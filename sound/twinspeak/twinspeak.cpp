@@ -64,6 +64,36 @@
 //    request on every leg) -- no busy wait anywhere in the engine.
 //
 //  CHANGELOG (condensed; full notes in CHANGELOG.txt):
+//    v9.6.4 THE START-ALIGN REPAIR (field: "I still get the center device
+//            delay ... a rare case where leg1 doesn't even apply an offset
+//            at all ... delays very inconsistent even with delay1_ms high").
+//            AUDIT FIRST: every sync path (event servo, packet steer,
+//            reopen landing, pump pop floors, warden bite) re-derived --
+//            all delay-neutral and prefill-true. THE BUG was the START
+//            ALIGN's clip, run once after every start/apply-restart:
+//            (1) it bounded the late leg's skip by the DEPTH DIFFERENCE
+//            vs the reference -- which is mostly the KNOBS' difference in
+//            disguise (delay1_ms high + delay2_ms ~0 => a NEGATIVE
+//            "excess") -- so the align silently declined and the USB
+//            center's start stagger rode as a PERMANENT offset, re-rolled
+//            on every restart (the "very inconsistent delays");
+//            (2) with the start order reversed (the reference early, leg1
+//            late), the same bound let the skip run PAST the prefill into
+//            real content -- leg1's 68 ms bootstrap consumed whole (the
+//            rare "no offset at all");
+//            (3) the 250 ms first-switch wait gave up on slow USB opens
+//            outright ("alignment skipped") -- every leg's stagger rode.
+//            THE FIX: the skip is bounded by the leg's own QUIET HEAD --
+//            remaining PREFILL SILENCE (prefillRemaining, the pop floor's
+//            own account) plus the bit-zero run behind it (new
+//            Ring::quietHead -- peekZero's counting twin). A knob can
+//            never inflate the bound, a note can never be eaten; skipped
+//            prefill comes off prefillRemaining so it is spent once. The
+//            wait is 2 s (USB enumeration class). THE START TRIM gets the
+//            same bound: a slow open that lapped the cap left CONTENT at
+//            the head (evictions already shifted it), and the old unbounded
+//            trim ate it; now it clips to the quiet head and lets the
+//            servo drain the residue. NO new ini key, NO UI row.
 //    v9.6.3 FIELD ROUND (three asks):
 //            (a) THE DELAY-COMPENSATED DRIFT: the health line's drift
 //                column (and the warden baseline + err built on it) now
@@ -3665,7 +3695,7 @@
 // v7.9.0: ONE version constant. The startup banner used to carry a stale
 // hard-coded "v7.1.19" string no matter the real build -- every version-
 // bearing string now quotes this (banner, ini template header).
-#define TWS_VERSION "9.6.3"
+#define TWS_VERSION "9.6.4"
 #include <propsys.h>
 #include <propidl.h>
 #include <mmdeviceapi.h>
@@ -4267,6 +4297,31 @@ struct Ring {
             n -= frames;
         }
         return true;
+    }
+    // v9.6.4: how many of the OLDEST n frames are bit-zero -- the
+    // START ALIGN's head bound (see there). Wrap-aware, word-wise like
+    // peekZero; stops at the first non-zero frame. Read-only.
+    size_t quietHead(size_t n) const {
+        const unsigned long long t = tail.load(std::memory_order_relaxed);
+        const unsigned long long h = head.load(std::memory_order_acquire);
+        size_t avail = (size_t)(h - t);
+        if (n > avail) n = avail;
+        size_t done = 0;
+        size_t off  = ((size_t)t & mask) * stride;
+        while (n) {
+            size_t frames = cap - (size_t)t % cap;   // to the seam
+            if (frames > n) frames = n;
+            const size_t words = frames * (stride / 2);
+            const unsigned long long* w = (const unsigned long long*)&buf[off];
+            size_t i = 0;
+            for (; i < words; ++i)
+                if (w[i]) break;
+            done += i / (stride / 2);   // whole words; stride 8 = 4 words exact
+            if (i < words) break;
+            off = 0;
+            n -= frames;
+        }
+        return done;
     }
     // v6.5: bulk prefill in chunks -- a chunk must NEVER exceed cap:
     // pushOverwrite clamps n > cap by dropping from src, which would
@@ -7535,7 +7590,7 @@ static void futexPark(const long expect)
 {
     if (g_pWaitOnAddress && g_pWakeByAddressAll) {
         long e = expect;
-        g_pWaitOnAddress((volatile VOID*)&g_mixSeq, &e, sizeof(e), 250);
+        g_pWaitOnAddress((volatile VOID*)&g_mixSeq, &e, sizeof(e), 2000);
     } else {
         // the fallback: brief spin, then yield -- a wake-less machine still
         // serves every round within one 250 ms timeout window
@@ -14157,10 +14212,28 @@ static int engineMain(const std::string& iniPath, bool fgForce,
         if (!SL.raw.cap) continue;                     // ring not built
         const long long level = (long long)SL.raw.count();
         if (level > (long long)(SL.delayFrames + SL.anchorFrames)) {
-            const size_t dropped =
-                SL.raw.discardOldest((size_t)(level - (long long)SL.delayFrames - (long long)SL.anchorFrames));
-            tlog("[twinspeak] leg%d sync     : start trim: dropped %llu fr of pre-playback backlog -- the first buffer opens at the delay anchor\n",
-                 li + 1, (unsigned long long)dropped);
+            // v9.6.4: the trim is bounded by the QUIET HEAD (the align's
+            // own rule): pre-playback the head is normally pure prefill,
+            // but a slow device open that let the ring lap its cap has
+            // already evicted oldest -- the head is then CONTENT, and an
+            // unbounded trim ate it (leg1's "no offset at all" whenever
+            // the Realtek opened slow). Clip to what is bit-zero at the
+            // head plus the remaining prefill; the residue rides as depth
+            // the servo drains, never as a skip through a note.
+            long long want = level - (long long)SL.delayFrames - (long long)SL.anchorFrames;
+            const long long headRoom = (long long)SL.prefillRemaining
+                                     + (long long)SL.raw.quietHead((size_t)want
+                                                                   + SL.prefillRemaining);
+            if (want > headRoom) want = headRoom;
+            if (want > 0) {
+                const size_t dropped =
+                    SL.raw.discardOldest((size_t)want);
+                const size_t p = (dropped < SL.prefillRemaining)
+                               ? dropped : SL.prefillRemaining;
+                SL.prefillRemaining -= p;   // ledger-true: the prefill spent once, here
+                tlog("[twinspeak] leg%d sync     : start trim: dropped %llu fr of pre-playback backlog -- the first buffer opens at the delay anchor\n",
+                     li + 1, (unsigned long long)dropped);
+            }
         }
     }
 
@@ -14226,7 +14299,14 @@ static int engineMain(const std::string& iniPath, bool fgForce,
                 if (g_leg[i].popped.load(std::memory_order_acquire) == 0) { all = false; break; }
             }
             if (all) break;
-            if (GetTickCount64() - alignT0 > 250) break;   // a dead leg: watchdog territory
+            // v9.6.4: 250 ms -> 2000 ms. The old give-up window was sized
+            // for a local DAC; a slow USB open (the field's combo-jack
+            // center) takes its first callback hundreds of ms later, the
+            // align declared "skipped" and EVERY leg's stagger rode -- the
+            // "very inconsistent delays on every start" signature. 2 s
+            // covers the USB enumeration path (a dead leg is still watchdog
+            // territory -- this loop only waits for first switches).
+            if (GetTickCount64() - alignT0 > 2000) break;
             Sleep(1);
         }
         unsigned long long fs[4] = { 0, 0, 0, 0 };
@@ -14239,9 +14319,10 @@ static int engineMain(const std::string& iniPath, bool fgForce,
             if (fs[i]) ++nPart; else missing = true;
         }
         if (missing || nPart < 2) {
-            tlog("[twinspeak] start align  : a leg never handed in its first buffer switch (dead or released) --\n"
-                 "                            alignment skipped (the watchdog owns a dead leg; a released leg\n"
-                 "                            aligns itself on its quiet reopen)\n");
+            tlog("[twinspeak] start align  : a leg never handed in its first buffer switch within 2 s (dead,\n"
+                 "                            released, or a USB open still enumerating) -- alignment skipped for\n"
+                 "                            the legs that DID start (each leg's own servo owns it from here; the\n"
+                 "                            delay knobs are untouched either way)\n");
         } else {
             int ref = -1;
             for (int i = 0; i < 4; ++i)
@@ -14255,25 +14336,50 @@ static int engineMain(const std::string& iniPath, bool fgForce,
                 // later holds ~gapFr frames more in its raw ring -- skipping
                 // them oldest-first (bit-exact, ledger-true) puts every
                 // stream at the same depth, so all legs open their stream on
-                // the same instant. The delay/offset differences are left
-                // exactly as configured: the skip is clipped to the excess
-                // and only ever consumes PREFILL SILENCE.
+                // the same instant.
+                // v9.6.4 THE QUIET-HEAD BOUND (the v8.1.0 clip was depth-
+                // difference -- the KNOBS' own difference in disguise, and
+                // both of its failure modes hit the field at once: with the
+                // reference the DELAYED leg (delay1_ms high) the late leg's
+                // "excess" was NEGATIVE, the align silently declined, and
+                // the center kept its whole start stagger as a permanent
+                // offset; with the reference the EARLY leg the same clip
+                // let the skip run PAST the prefill into real content --
+                // leg1's offset consumed whole, "no offset at all"). The
+                // skip is now bounded by what is actually inaudible on THIS
+                // leg: its remaining PREFILL SILENCE plus any bit-zero
+                // content behind it (Ring::quietHead scans the head run).
+                // A knob can never inflate the bound and a note can never
+                // be eaten; the delay/offset differences stay configured.
                 Leg& T = g_leg[i];
                 bool clipped = false;
-                const long long excess = (long long)T.raw.count()
-                                       - (long long)g_leg[ref].raw.count();
-                if (gapFr > excess) { gapFr = excess; clipped = true; }
+                const long long headRoom = (long long)T.prefillRemaining
+                                         + (long long)T.raw.quietHead(
+                                               (size_t)gapFr + T.prefillRemaining);
+                if (gapFr > headRoom) { gapFr = headRoom; clipped = true; }
                 if (gapFr > 0) {
+                    // v9.6.4: ledger-true bookkeeping -- the skipped frames
+                    // leave the ring through BOTH accounts (tail AND
+                    // seqTail inside discardOldest), and the ones that were
+                    // still PREFILL come off prefillRemaining too (the pop
+                    // floor's own counter: without this the prefill would
+                    // be spent twice -- once here, once by the floor).
+                    {
+                        const size_t p = ((size_t)gapFr < T.prefillRemaining)
+                                       ? (size_t)gapFr : T.prefillRemaining;
+                        T.prefillRemaining -= p;
+                    }
                     T.raw.discardOldest((size_t)gapFr);
                     tlog("[twinspeak] start align  : leg%d began eating %lld us after leg%d -- skipped %lld fr\n"
-                         "                            (%.2f ms)%s of its deeper backlog so every leg opens its\n"
+                         "                            (%.2f ms)%s of its quiet head so every leg opens its\n"
                          "                            stream on the same instant (bit-exact, ledger-true)\n",
                          i + 1, gapUs, ref + 1, gapFr,
                          (double)gapFr * 1000.0 / (double)kSampleRate,
-                         clipped ? " (clipped to the available excess)" : "");
+                         clipped ? " (clipped to the quiet head)" : "");
                 } else {
-                    tlog("[twinspeak] start align  : leg%d stagger %lld us vs leg%d, but it holds no excess to\n"
-                         "                            skip -- leaving it to the baseline calibration\n",
+                    tlog("[twinspeak] start align  : leg%d stagger %lld us vs leg%d, but its quiet head is\n"
+                         "                            spent -- the stagger rides as configured (the sync\n"
+                         "                            servo absorbs it; the delay knobs are untouched)\n",
                          i + 1, gapUs, ref + 1);
                 }
             }
