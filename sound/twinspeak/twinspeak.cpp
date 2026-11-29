@@ -64,6 +64,41 @@
 //    request on every leg) -- no busy wait anywhere in the engine.
 //
 //  CHANGELOG (condensed; full notes in CHANGELOG.txt):
+//    v9.6.6 THE LATENCY KNOB (field: "This works. Now, I want to reduce the
+//            latency to 10ms max instead of it being like 24ms max as I
+//            observe"). The observed 24 ms was the no-delay leg's RING --
+//            the packet servo's target: anchor = 2 x the negotiated period
+//            (the device buffer, 16 ms -- a pre-packet-mode model: the
+//            device buffer sits DOWNSTREAM of the ring; holding ring-space
+//            for it double-counted) + kPktFloorFr = 384 (8 ms, "one VAC
+//            burst" -- the burst bridge AGAIN). THE SIM (scripts/
+//            sim_target.cpp, the field's ~528 fr / ~10.5 ms quanta): 16 ms
+//            = zero held frames, 14 = ~19 fr/s held tails, 12 = ~23,
+//            10 = ~50 (a 1-3 frame repeat at callback edges, ~1 ms of
+//            repeated audio per second), and the source's own quantum is
+//            the hard floor below that. THE CHANGES:
+//            (a) latency_ms (ini + ini-rewrite list, default 10, clamped
+//            [0,200] then span-safe): in packet mode the servo's anchor IS
+//            the knob -- target = delay + latency_ms exactly, clamped >=
+//            one negotiated period so the engaged span always fits.
+//            packet_mode = off keeps the warden's device-buffer anchor.
+//            (b) kPktFloorFr 384 -> 96 (2 ms): the LOOKAHEAD only -- the
+//            burst-bridge job moved into the knob, ending the
+//            bridge + bridge double-count.
+//            (c) THE PARTIAL POP, RESTORED UNDER THE TOTAL FLOOR: the
+//            v9.5.0c all-or-nothing guard turned every burst trough under
+//            one span into a WHOLE held period; with the ring riding the
+//            quanta that was every burst. The engaged path now pops
+//            min(take, usable-above-the-delay-floor) -- the sampler
+//            produces what its window allows (the carry is chunk-relative
+//            and stays exact), the callback tail repeats the last mixed
+//            frame for the few missing outputs, and only a usable depth of
+//            ZERO holds the whole callback (the old semantics). The
+//            v9.6.5 total floor is untouched: the pop can never reach
+//            below delayFrames.
+//            (d) The start log prints the live target with the tradeoff
+//            table; the ini header documents the knob. NO UI row (ini
+//            only, like the other tuning keys).
 //    v9.6.5 THE DELAY-PREFILL COLLAPSE (field: "I still get no delayN_ms
 //            accountability -- that's the whole point of the knobs"). The
 //            v9.6.4 log proved the knobs parsed and the 64 ms prefill was
@@ -3732,7 +3767,7 @@
 // v7.9.0: ONE version constant. The startup banner used to carry a stale
 // hard-coded "v7.1.19" string no matter the real build -- every version-
 // bearing string now quotes this (banner, ini template header).
-#define TWS_VERSION "9.6.5"
+#define TWS_VERSION "9.6.6"
 #include <propsys.h>
 #include <propidl.h>
 #include <mmdeviceapi.h>
@@ -3887,12 +3922,16 @@ static constexpr unsigned kOutPeriods        = 2;    // v9.6.1: 384 fr x2 period
 // (4000 ppm = 0.4%) drains a 4096-fr cable burst in ~21 s with NO click
 // (a rate bend has no discontinuity; the warden's 240-fr skip clicked).
 static constexpr long kPktPpmPerFrame = 50;
-static constexpr long kPktFloorFr    = 384;  // v9.5.6: 8.0 ms -- one VAC burst minus the margin the corrected
-                                              // deadline-form jitter sim proved spare (trough 443.6 fr above the
-                                              // delay floor at 384, zero flow-time shorts; the old 512 was sized
-                                              // by a jitter model that skipped releases and faked a dryout --
-                                              // v9.5.1 lineage: the servo target rides delay+anchor+this, never below
-                                              // (v9.5.0c's 8 fr left the 4-knot window stranded on
+static constexpr long kPktFloorFr    = 96;   // v9.6.6: 2.0 ms -- the LOOKAHEAD only: the engaged span
+                                              // reads want+3 knots past its outputs and the burst-trough
+                                              // margin the v9.5.6 sim proved spare stays above it. The
+                                              // old 384 (8 ms, "one VAC burst minus the margin") was a
+                                              // BURST BRIDGE -- that job moved INTO the anchor (now the
+                                              // latency_ms knob), so the target is no longer bridge +
+                                              // bridge (the field's 24 ms no-delay ring vs the ~10.5 ms
+                                              // quanta it bridges). v9.5.1 lineage: the servo target
+                                              // rides delay+anchor+this, never below (v9.5.0c's 8 fr left
+                                              // the 4-knot window stranded on
                                               // every burst arrival gap)
 static constexpr long kPktMaxPpm      = 4000;
 // v9.5.1 SERVO v2: steer the AVERAGED depth, engage with hysteresis.
@@ -4076,6 +4115,21 @@ struct Config {
     // to the bit-exact path), and a non-48k device gets an ENGINE-side
     // 48k->deviceRate Hermite resampler. off = the v9.4.0 discipline exact.
     bool        packetMode      = true;
+    // v9.6.6 THE LATENCY KNOB: the ring depth (in ms, ABOVE the delay
+    // prefill) the packet servo holds. The old anchor was "2 x the
+    // negotiated period" (the device buffer, 16 ms) + an 8 ms burst floor =
+    // a 24 ms no-delay ring -- the field's ask: "reduce the latency to
+    // 10ms max". The sim table (scripts/sim_target.cpp, ~10.5 ms VAC
+    // quanta): 16 ms = zero held frames, 14 = ~19 fr/s, 12 = ~23,
+    // 10 = ~50 (a 1-3 frame held tail at callback edges, ~1 ms of repeated
+    // audio per second -- inaudible class); with the v9.6.6 partial pop
+    // the tails halve. Default 10 (the field's ask); 14-16 is the
+    // artifact-free zone; below ~10 the real lever is the SOURCE's own
+    // quantum (the VAC's period -- the ring must bridge whatever the
+    // source delivers). Clamped >= one negotiated period + the floor (the
+    // engaged span must fit) -- the servo target can never starve the
+    // span regardless of the knob.
+    float       latencyMs       = 14.0f;
     // v9.6.1 THE AUDIO CLOCK: which leg every OTHER leg syncs its play
     // boundary to (the cross-leg reference). "leg1" (default -- the
     // Realtek, the field's proven master), "leg2", "leg3", or "off" (no
@@ -5895,6 +5949,27 @@ static void legUpdateServoTuning(int idx)
     const long long minAnchor = (long long)periodFr * (long long)kSampleRate / (long long)rate;
     if (anchor < minAnchor) anchor = minAnchor;
     if (anchor > 4096) anchor = 4096;   // a runaway report: 85 ms of anchor is not physics
+    // v9.6.6: in PACKET MODE the anchor is the LATENCY KNOB, not the
+    // device buffer. The old anchor (the device buffer, 2 x period = 16 ms
+    // on the field's legs) modeled the pre-packet warden's pad target; in
+    // packet mode the ring's one real job is bridging the CAPTURE quanta,
+    // and the device buffer sits DOWNSTREAM of the ring (it adds its own
+    // latency on top; holding ring-space for it double-counted). The
+    // servo target becomes delay + latency_ms exactly: the knob the
+    // field asked for ("reduce the latency to 10ms max instead of ~24ms
+    // as I observe" -- the observed 24 was THIS anchor 16 + the old 8 ms
+    // burst floor). Clamped so the engaged span (one callback's take)
+    // always fits above the delay floor: latency < one period + the
+    // lookahead rides at the clamp. packet_mode = off keeps the warden's
+    // device-buffer anchor (the v8.4.18 discipline is untouched).
+    if (g_cfg.packetMode) {
+        long long want = (long long)((double)kSampleRate * (double)g_cfg.latencyMs / 1000.0)
+                       - (long long)kPktFloorFr;
+        const long long spanSafe = minAnchor;   // one negotiated period, 48k frames
+        if (want < spanSafe) want = spanSafe;
+        if (want > 4096) want = 4096;
+        anchor = want;
+    }
     L.anchorFrames = (size_t)anchor;
     // tau = period / rate seconds per update; alpha = update / (tau + update)
     const double upd = (double)periodFr / (double)rate;   // seconds between once-per-period updates
@@ -6158,8 +6233,10 @@ static void bufferSwitchFill(int idx, float* out, size_t frameCount) {
             // v9.6.0: the setpoint carries the CROSS-LEG STEER (see
             // pktSteerToFirst). The floor is the leg's OWN safety net:
             // steer - floor must keep the target above delay + 64 fr
-            // (kPktFloorFr minus the steer clamp already guarantees it,
-            // the belt clamps again).
+            // (v9.6.6: kPktFloorFr is the 2 ms lookahead only, so the
+            // arithmetic no longer guarantees it alone -- the belt
+            // clamp below does, and the anchor's own span-safe clamp
+            // keeps anchor >= one period for the slack).
             long long steerFr = (long long)L.pktSteerFr;
             {
                 const long long minTgt = (long long)L.delayFrames + 64;
@@ -6268,37 +6345,35 @@ static void bufferSwitchFill(int idx, float* out, size_t frameCount) {
                 // semantics), and the next period opens with a full
                 // ring. One period of held frames is inaudible; a
                 // stranded carry repeats.
-                if (avail < take) break;
-                // v9.5.1 THE ENGAGED PATH'S DELAY FLOOR: the bypass
-                // pop floor (below) is not enough -- an ENGAGED servo
-                // popping `take` frames a period still drains the
-                // prefill through a silent cable (loop_sim_v2: ring
-                // min 6.8 fr against a 2880 fr floor). The delay
-                // prefill is untouchable in BOTH paths: an engaged
-                // `take` that would eat below delayFrames pops
-                // NOTHING and breaks -- the period holds its last
-                // mixed frame (the partial-pop semantics), the
-                // prefill survives the idle, and the first frame of
-                // the next burst lands exactly delayMs late.
-                // v9.6.5 THE SUB-FLOOR HOLE: this guard only armed when
-                // avail >= delayFrames, so a ring that ever dipped
-                // UNDER its own floor (a start-align skip through the
-                // prefill -- it spends the very silence the floor
-                // exists to keep) fell into an UNGUARDED region: the
-                // engaged path kept popping `take` a period and bled
-                // the ring to ~0, then parked it there for the whole
-                // run -- the field's raw1 0.6 ms against a 64 ms knob,
-                // every boot, "delayN_ms not applied at all" whenever
-                // the clock mismatch kept the servo engaged (the
-                // bypass floor never ran). The floor is now TOTAL:
-                // usable = avail - delayFrames (0 at/under the floor),
-                // and a take that exceeds it pops NOTHING.
+                // v9.6.6 THE PARTIAL POP, RESTORED UNDER THE TOTAL FLOOR:
+                // with latency_ms riding the ring close to the source's
+                // own quanta (the field's VAC delivers ~528 fr every
+                // ~10.5 ms), the burst-trough regularly sits under one
+                // full span, and the all-or-nothing guard above turned
+                // EVERY trough into a WHOLE held period (the sim, at a
+                // 10 ms target vs 10.5 ms quanta: a full-callback hold
+                // every burst). The guard's two stated failures predate
+                // the v9.6.6 world: the "stranded carry" is exactly what
+                // pktResample's chunk-relative carry handles (the window
+                // breaks early, the phase lands n-relative, the next
+                // chunk re-tracks through pktHist), and the "silence
+                // tail" is the hold path (v9.6.0: the tail repeats the
+                // last MIXED frame, never a hole). So: pop min(take,
+                // usable) -- the sampler produces what its window allows
+                // (produced <= want by construction), the last few
+                // outputs of the callback hold the last mixed frame
+                // (a 1-3 frame repeat at a callback edge -- the sim:
+                // ~50 fr/s at 10 ms, ~1 ms of repeated audio per
+                // second), and the delay floor stays TOTAL (the pop
+                // never reaches below delayFrames; only a usable depth
+                // of ZERO breaks and holds, the old semantics).
+                // scripts/sim_target.cpp carries the table.
                 {
                     const size_t uFloor = (avail > L.delayFrames)
                                         ? (avail - L.delayFrames) : 0;
-                    if (uFloor < take) break;
+                    n = (uFloor < take) ? uFloor : take;
                 }
-                n = take;
+                if (n == 0) break;   // nothing usable above the delay floor: the hold
             } else {
                 // v9.5.1 POP FLOOR: the bypass never pops below the
                 // delay PREFILL. While the cable renders silence the
@@ -8311,6 +8386,16 @@ static void writeTemplate(const char* path) {
         "delay2_ms = 0\n"
         "offset3_ms = 0\n"
         "\n"
+        "; LATENCY (v9.6.6): latency_ms is the ring depth (in ms, ON TOP of the\n"
+        "; delay prefills above) the packet servo holds on every leg -- the\n"
+        "; engine's own jitter-buffer latency. The v9.6.5 default was the device\n"
+        "; buffer + the burst floor (24 ms); the sim table against the VAC's\n"
+        "; ~10.5 ms quanta: 16 = artifact-free, 14 = ~19 fr/s held tails,\n"
+        "; 12 = ~23, 10 = ~50 (a 1-3 frame repeat at callback edges -- ~1 ms of\n"
+        "; repeated audio per second, inaudible class). Clamped so one engaged\n"
+        "; span always fits; below ~10 the real lever is the VAC's own cadence.\n"
+        "latency_ms = 10\n"
+        "\n"
         "; v6.6.8: exclusive (WASAPI, both legs), capture_exclusive and\n"
         "; align_modes are part of the engine now -- ALWAYS ON, no ini key.\n"
         "; Both legs open WASAPI-exclusive together (a driver refusal reopens\n"
@@ -8746,6 +8831,10 @@ static void cfgSanitize() {
     // v8.4.0: the rear offsets ride the same clamps as the delays.
     if (g_cfg.offset3Ms < 0.0f)   g_cfg.offset3Ms = 0.0f;
     if (g_cfg.offset3Ms > 1000.0f) g_cfg.offset3Ms = 1000.0f;
+    // v9.6.6: the latency knob rides the same clamps (the anchor math
+    // clamps to the span-safe floor on top of this).
+    if (g_cfg.latencyMs < 0.0f)    g_cfg.latencyMs = 0.0f;
+    if (g_cfg.latencyMs > 200.0f)  g_cfg.latencyMs = 200.0f;
     // v8.3.0: the drift trio's clamps are GONE with the keys -- hardcoded
     // constants (5 ms / 5000 ms / 30 min); nothing left to sanitize.
     // v9.0.1: the backend normalization is GONE with the keys -- WASAPI is
@@ -8848,6 +8937,7 @@ static bool loadIni(const char* path) {
         }
         else if (key == "delay1_ms")      g_cfg.delay1Ms = (float)atof(val.c_str());
         else if (key == "delay2_ms")      g_cfg.delay2Ms = (float)atof(val.c_str());
+        else if (key == "latency_ms")     g_cfg.latencyMs = (float)atof(val.c_str()); // v9.6.6: the ring depth the servo holds above the delay prefill
         else if (key == "offset3_ms")     g_cfg.offset3Ms = (float)atof(val.c_str()); // v8.4.0 rears (v8.4.11: the one rear leg)
         // v8.4.11: offset4_ms is RETIRED -- read-and-ignored, like out1ms.
         else if (key == "out2_first")     g_cfg.out2First = true;   // v9.5.1: retired -- accepted, always center-first
@@ -10407,7 +10497,8 @@ static std::string boolText(bool b) { return b ? "on" : "off"; }
 static std::string cfgValueText(const std::string& key) {
     char b[512];
     if      (key == "delay1_ms")         { snprintf(b, 64, "%g", g_cfg.delay1Ms); return b; }
-    else if (key == "delay2_ms")         { snprintf(b, 64, "%g", g_cfg.delay2Ms); return b; }
+    if      (key == "delay2_ms")         { snprintf(b, 64, "%g", g_cfg.delay2Ms); return b; }
+    if      (key == "latency_ms")        { snprintf(b, 64, "%g", g_cfg.latencyMs); return b; } // v9.6.6
     else if (key == "offset3_ms")        { snprintf(b, 64, "%g", g_cfg.offset3Ms); return b; }   // v8.4.0
     else if (key == "gain_l")            { snprintf(b, 64, "%g", g_cfg.gainL);     return b; }
     else if (key == "gain_r")            { snprintf(b, 64, "%g", g_cfg.gainR);     return b; }
@@ -10474,6 +10565,7 @@ static std::string cfgValueText(const std::string& key) {
 // rides the same verbatim-copy path.
 static const char* kIniKeys[] = {
     "delay1_ms", "delay2_ms", "offset3_ms",                    // v8.4.0 rears (v8.4.11: offset4_ms retired)
+    "latency_ms",                                              // v9.6.6: the packet ring's depth above the delay prefill
     "input_device", "input_is_output", "packet_mode",         // v9.5.0: per-packet trim + ASRC
     "audio_clock",                                            // v9.6.1: the cross-leg sync reference (leg1/leg2/leg3/off)
     "output_device1", "output_device2",
@@ -14711,6 +14803,21 @@ static int engineMain(const std::string& iniPath, bool fgForce,
                (ep1 - ep2) > 0.05 ? "leg1 arrives later -- raise delay2_ms" :
                (ep1 - ep2) < -0.05 ? "leg2 (center) arrives later -- raise delay1_ms" :
                "printed paths are EQUAL -- any offset left is device silicon");
+    }
+    // v9.6.6: the latency knob, printed once with its tradeoff so the
+    // field can see what the ring is riding at and why.
+    if (g_cfg.packetMode && !g_leg[0].disabled) {
+        const double tgtMs = ((double)g_leg[0].anchorFrames + (double)kPktFloorFr)
+                           * 1000.0 / (double)kSampleRate;
+        tlog("[twinspeak] latency        : packet ring target = %.1f ms (latency_ms = %g; the depth the servo\n"
+             "                            holds ABOVE each leg's delay prefill, clamped so the engaged span always\n"
+             "                            fits). The v9.6.5 anchor was the device buffer + the burst floor (16 + 8\n"
+             "                            = 24 ms); sim table vs the VAC's ~10.5 ms quanta: 16 ms = artifact-free,\n"
+             "                            14 = ~19 fr/s held tails, 12 = ~23, 10 = ~50 (a 1-3 frame repeat at\n"
+             "                            callback edges -- ~1 ms of repeated audio per second). Below ~10 the\n"
+             "                            ring must bridge quanta the SOURCE controls (the VAC's own period) --\n"
+             "                            lower the cable's cadence and the knob follows.\n",
+             tgtMs, (double)g_cfg.latencyMs);
     }
     // v8.4.0: the rear legs' est paths against the mains -- trim
     // offset3_ms from this number (a rear that arrives EARLY takes the
