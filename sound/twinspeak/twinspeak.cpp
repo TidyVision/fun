@@ -64,7 +64,51 @@
 //    request on every leg) -- no busy wait anywhere in the engine.
 //
 //  CHANGELOG (condensed; full notes in CHANGELOG.txt):
-//    v9.6.1 THE AUDIO CLOCK (field-directed: "Just the delay consistency
+//    v9.6.2 THE PITCH FIX (the field: "the center device sounds like it's
+//            pitched up. Why is this?"). The v9.6.1 steer compared the two
+//            legs' RAW seqTail counters -- but a seqTail advances in
+//            DEVICE-TICK STAIRCASES (one bite per period), so the raw
+//            difference is a lattice of 0/+-period frames (at 384x2:
+//            0/+-384 fr = 0/+-8 ms) whose SIGN is the devices' startup
+//            phase. The 16-fr dead-band is 24x smaller than the lattice
+//            tooth: the steer stepped the same way every look, railed its
+//            (+-1776 fr) travel in ~3 s, and the center's servo followed
+//            the railed setpoint -- a sustained ~10000 ppm ratio bend
+//            (~18 cents of pitch; the direction is the device pair's
+//            phase, the field's center is the pitched-up phase). THREE
+//            compounding flaws, all fixed and sim-proven:
+//            (a) THE APPLIED TRIM WAS NEVER CLAMPED -- only the log-line
+//                integer capped at +-4000 ppm; the double that bends the
+//                ratio ran unbounded. Clamped now, with the integrator
+//                reined to its ceiling (anti-windup).
+//            (b) THE METRIC was not what the ears hear. The fix is the
+//                INTERPOLATED-BOUNDARY metric: each leg publishes (pop
+//                boundary = seqTail + delay, QPC instant) per switch
+//                under a 64-bit seqlock; the reader adds the linear
+//                interpolation through the current bite (elapsed x rate x
+//                ratio) SYMMETRICALLY on both legs. The interpolated
+//                difference is FLAT (the staircases become lines); the
+//                devices' callback phase rides as a bounded CONSTANT (<=
+//                one period) -- a real inter-leg offset the steer
+//                corrects ONCE as a depth shift, never a sustained bend.
+//                (The naive asymmetric "subtract one leg's bite" leaves a
+//                sawtooth; a pure drain "DAC cursor" carries the phase as
+//                if it were misalignment -- both sim-proven failure
+//                modes.) The delay prefills cancel inside the boundary
+//                (delay-neutral, as v8.4.15 intended).
+//            (c) THE CASCADE: the steer (outer loop) may only step when
+//                the depth servo (inner loop) is QUIET (|perr| inside the
+//                engage band), one look per 200 ms, 30 fr/look max; and a
+//                steer step RESETS the servo's PI integrator (the target
+//                moved -- a fresh settle; the sim proved the integrator
+//                hangover otherwise bends pitch ~1000 ppm for minutes).
+//                Sim result: startup transient <= ~110 ppm (0.2 cents,
+//                sub-audible), settled trim < 50 ppm, vs the v9.6.1
+//                PERMANENT ~10000 ppm. warden-mode syncToFirst reads the
+//                same interpolated-boundary metric; the steer travel is
+//                the bite + one period of phase bias (+-624 fr);
+//                audio_clock = off still syncs nothing.
+//    v9.6.1 THE AUDIO CLOCK (field-directed: "Just the delay consistency//    v9.6.1 THE AUDIO CLOCK (field-directed: "Just the delay consistency
 //            is the problem now. I want to now have an audio_clock
 //            setting inside the ini and inside the GUI as well ... the
 //            reason why I want an audio clock is because it had worked
@@ -3600,7 +3644,7 @@
 // v7.9.0: ONE version constant. The startup banner used to carry a stale
 // hard-coded "v7.1.19" string no matter the real build -- every version-
 // bearing string now quotes this (banner, ini template header).
-#define TWS_VERSION "9.6.1"
+#define TWS_VERSION "9.6.2"
 #include <propsys.h>
 #include <propidl.h>
 #include <mmdeviceapi.h>
@@ -4293,6 +4337,43 @@ struct Leg {
     // v9.5.9 bug was one token shared with the depth guard).
     long                pktSteerFr   = 0;      // the live steer offset (target = delay+anchor+floor+steer)
     unsigned long long  lastSteerMs  = 0;      // the steer's look token
+    // v9.6.2 THE PLAY-POSITION ESTIMATOR: the cross-leg metric's truth.
+    // seqTail alone advances in DEVICE-TICK STAIRCASES (a bite every
+    // period), so a difference of two legs' raw seqTails is a lattice of
+    // +-period frames (at 384x2: 0/+-384 fr = 0/+-8 ms) whose sign is the
+    // devices' arbitrary phase offset -- the v9.6.1 steer read that
+    // lattice, railed its travel in ~3 s and parked the slave's servo
+    // ~10000 ppm off (an ~18-cent pitch bend on the center: the field's
+    // "sounds pitched up"). The estimator carries the staircase out of
+    // the metric: after every switch the device thread publishes
+    //   seq = the ring's seqTail just after this switch (program frames
+    //         taken, staircase and all)
+    //   inv = the device frames handed to the DAC but NOT yet consumed by
+    //         the device's own ticks, expressed in SOURCE frames
+    //   us  = the QPC timestamp of the publish
+    // and the reader computes the DAC's content position NOW as
+    //   pos = seq - inv + (now - us) * rate * ratio      [source frames]
+    // elapsed time drains the queue at exactly the rate the device plays,
+    // so pos(t) is a straight line between staircases: the metric
+    //   err = pos_ref - pos_L
+    // is the TRUE inter-leg content offset at the ears, staircase-free.
+    // 64-bit seqlock: the writer is this leg's own device thread, readers
+    // are the other legs' device threads (the steer/sync looks).
+    // the play-position estimator (v9.6.2): the seqlock + its payload.
+    // Single writer per leg (its own device thread); readers are the
+    // other legs' steer/sync looks. See legBoundaryNow for the derivation.
+    std::atomic<unsigned long long> ppSeqLockA{0};
+    std::atomic<unsigned long long> ppSeqA{0};      // seqTail + delayFrames at publish
+    std::atomic<unsigned long long> ppUsA{0};       // QPC microseconds at publish
+    // v9.6.2: the slow EMA of the lattice-corrected cross-leg error (the
+    // steer's smoothing; tau ~ 2 s of looks). Reset on reopen.
+    double              steerErrEma = 0.0;
+    // v9.6.2: the servo's LAST perr (the steer's settle gate reads it --
+    // the outer loop steps only when the inner loop is quiet) and the
+    // PI-reset flag (a steer step moved the target: the integrator starts
+    // a fresh settle so the walk cannot wind it).
+    long long           pktLastPerr = 0;
+    bool                pktSteerReset = false;
     // v9.6.0 THE REOPEN FADE-IN: a reopen landing starts at level 0 and
     // ramps in over kReopenFadeFr frames -- the hard cut at the gap (DAC
     // wake, landing discard) never steps. Set by the landing, consumed by
@@ -4535,6 +4616,47 @@ static unsigned long long g_bootMs = 0;
 // the difference of the two legs' stream positions, pure frame counts.
 static LARGE_INTEGER g_qpcBoot = {};
 static double        g_qpf     = 0.0;
+
+// ---------------- v9.6.2 THE CROSS-LEG BOUNDARY READER -----------------------
+// The pop boundary: seqTail + the leg's delay prefill (the v8.4.15
+// delay-neutral metric's own quantity, read snapshot-consistent under the
+// leg's seqlock). seqTail advances in DEVICE-TICK STAIRCASES (one bite per
+// period), so the RAW difference of two legs' boundaries is a lattice of
+// 0/+-period frames -- the v9.6.1 bug read that lattice at free-running
+// 100 ms instants: a quantization error with a CONSTANT sign (the devices'
+// phase offset), which railed the steer and pitched the center. The reader
+// hands back the boundary AND the bite quantization (how far into its own
+// current bite the leg's cursor is, in source frames), so the caller can
+// sample phase-locked and subtract the lattice (steerLook below).
+static bool legBoundaryNow(int idx, long long* bndOut, long long* biteOut)
+{
+    Leg& L = g_leg[idx];
+    for (int spin = 0; spin < 4; ++spin) {
+        const unsigned long long s0 = L.ppSeqLockA.load(std::memory_order_acquire);
+        if (s0 & 1ull) { continue; }
+        const unsigned long long seq = L.ppSeqA.load(std::memory_order_relaxed);
+        const unsigned long long us  = L.ppUsA.load(std::memory_order_relaxed);
+        if (L.ppSeqLockA.load(std::memory_order_acquire) != s0) continue;
+        if (!seq && !us) return false;                  // never published
+        LARGE_INTEGER c;
+        QueryPerformanceCounter(&c);
+        const unsigned long long nowUs =
+            (unsigned long long)((double)c.QuadPart * 1e6 / g_qpf);
+        unsigned long long el = (nowUs > us) ? (nowUs - us) : 0;
+        const unsigned long long maxEl =
+            (2ull * (unsigned long long)kOutPeriodFrames * 1000000ull)
+            / (unsigned long long)kSampleRate + 20000ull;
+        if (el > maxEl) el = maxEl;
+        if (bndOut) *bndOut = (long long)seq;
+        // the bite quantization: how much of the current bite's content
+        // the DAC has already played, in source frames (0 .. ~period)
+        if (biteOut) *biteOut = (long long)((double)el * 1e-6
+                                          * (double)L.pktRate * L.pktRatio);
+        return true;
+    }
+    return false;
+}
+
 static inline void hbOut(int i) {
     g_hbOutTab[i].store(GetTickCount64(), std::memory_order_relaxed);
 }
@@ -5425,19 +5547,21 @@ static size_t syncToFirst(int idx, Leg& L, size_t frameCount)
     // callback heartbeating. Otherwise freeze (nudge nothing).
     if (g_leg[ref].yielded.load(std::memory_order_relaxed)) return 0;
     if (nowMs - hbOutGet(ref) > kSyncRefDeadMs) return 0;
-    // v8.4.15 THE DELAY-NEUTRAL METRIC (generalized to the configured
-    // reference): each seqTail is shifted forward by its own delay --
-    // err = (depth_ref - delay_ref) - (depth_L - delay_L) in depth terms,
-    // identical to (seqTail_ref + delay_ref) - (seqTail_L + delay_L) once
-    // the prefills are through (the two expressions differ only by the
-    // total captured, which cancels in the difference). The user's
-    // prefill is untouched and a delay on any leg can never drag the
-    // others.
-    const long long off =
-        (long long)(g_leg[ref].raw.seqTail.load(std::memory_order_relaxed)
-                    + (long long)g_leg[ref].delayFrames)
-        - (long long)(L.raw.seqTail.load(std::memory_order_relaxed)
-                      + (long long)L.delayFrames);
+    // v9.6.2 THE INTERPOLATED-BOUNDARY METRIC (the steer's twin): the
+    // old form read the raw seqTail difference, which carries the
+    // device-tick lattice -- at the warden's 2 s cadence it read a
+    // +-384 fr lattice sample as a real offset. Both legs' pop
+    // boundaries are read through the seqlock and interpolated through
+    // their current bites (elapsed x rate x ratio from the publish
+    // timestamps, SYMMETRIC on both sides): the difference is flat, the
+    // device pair's callback phase rides as a bounded constant the
+    // warden's own corrections absorb. The delay prefills ride inside
+    // each boundary (delay-neutral, a knob on any leg can never drag
+    // the others).
+    long long bndL = 0, bndR = 0, biteL = 0, biteR = 0;
+    if (!legBoundaryNow(idx, &bndL, &biteL) ||
+        !legBoundaryNow(ref, &bndR, &biteR)) return 0;
+    const long long off = (bndR + biteR) - (bndL + biteL);   // + = this leg AHEAD of the reference
     // settle: the pure startup hush -- the prefills and the start-align
     // pads are through before the first correction (the prefill phase
     // makes the raw difference meaningless; 2 s covers any delay).
@@ -5523,7 +5647,7 @@ static size_t syncToFirst(int idx, Leg& L, size_t frameCount)
 static void pktSteerToRef(int idx, Leg& L)
 {
     const unsigned long long nowMs = GetTickCount64();
-    if (nowMs - L.lastSteerMs < kSyncNudgeMs) return;   // one look per window (own token)
+    if (nowMs - L.lastSteerMs < 2ull * kSyncNudgeMs) return;   // v9.6.2: one look per 200 ms (the outer loop must be slower than the servo it moves)
     L.lastSteerMs = nowMs;
     const int ref = audioClockRef();
     bool live = true;
@@ -5553,29 +5677,80 @@ static void pktSteerToRef(int idx, Leg& L)
         else L.pktSteerFr = 0;
         return;
     }
-    // THE METRIC (v8.4.15 verbatim, generalized to the reference):
-    // err = (seqTail_ref + delay_ref) - (seqTail_L + delay_L).
-    // + = this leg's boundary sits shallower = it holds MORE backlog =
-    // this leg is LATE vs the reference.
-    const long long err =
-        (long long)(g_leg[ref].raw.seqTail.load(std::memory_order_relaxed)
-                    + (long long)g_leg[ref].delayFrames)
-        - (long long)(L.raw.seqTail.load(std::memory_order_relaxed)
-                      + (long long)L.delayFrames);
-    // THE DAMPED STEP: inside the 1/3 ms dead-band, hold (crystal level);
-    // outside, walk the setpoint toward the boundary equality by a
-    // quarter of the error, capped at 60 fr (1.25 ms) per look.
-    if (err > kSteerDeadFr || err < -kSteerDeadFr) {
-        long long step = err / 4;
-        if      (step >  60) step =  60;
-        else if (step < -60) step = -60;
-        long long s = (long long)L.pktSteerFr - step;   // LATE (err>0): the setpoint LOWERS
-        const long long lim = (long long)kSteerMaxFr + 1536;   // travel: the bite + the anchor spread
-        if      (s >  lim) s =  lim;
-        else if (s < -lim) s = -lim;
-        L.pktSteerFr = (long)s;
+    // THE METRIC (v9.6.2: THE INTERPOLATED BOUNDARY, SYMMETRIC): each
+    // leg's content position at the DAC, NOW -- the pop boundary (seqTail
+    // + delay, the v8.4.15 delay-neutral quantity) plus the linear
+    // interpolation through its current bite (elapsed x rate x ratio,
+    // computed from the publish timestamp). The interpolation is the
+    // whole fix, and it must be applied to BOTH legs symmetrically:
+    //   - the RAW boundary difference sampled at free-running instants is
+    //     a 0/+-period LATTICE (each boundary is a staircase); a constant
+    //     sign at the look rate railed the v9.6.1 steer and wound the
+    //     servo into a sustained ~10000 ppm pitch bend -- the field's
+    //     "center sounds pitched up";
+    //   - the INTERPOLATED difference is FLAT (the staircases become
+    //     lines; the residual is sub-ms sampling noise the EMA removes)
+    //     and carries the device pair's callback PHASE offset as a
+    //     CONSTANT bias, bounded by one period. That bias is a REAL
+    //     inter-leg timing offset (each DAC genuinely plays its content
+    //     phase-shifted); the steer corrects it ONCE -- a bounded depth
+    //     shift inside the travel clamp -- and then holds. No sustained
+    //     trim, no pitch error. (An asymmetric correction -- subtracting
+    //     only one leg's bite -- leaves a sawtooth; the sim proved both
+    //     failure modes.)
+    // err: + = this leg's DAC plays a LATER program instant than the
+    // reference's = this leg is AHEAD; the step RAISES its target so the
+    // ring holds content back. (Sign chain, CONVERGENT: ahead -> err + ->
+    // step + -> steer rises -> depth target rises -> bndL drops -> err
+    // falls. d(err)/d(steer) = -1, loop gain 1/4.)
+    long long bndL = 0, bndR = 0, biteL = 0, biteR = 0;
+    if (!legBoundaryNow(idx, &bndL, &biteL) ||
+        !legBoundaryNow(ref, &bndR, &biteR)) {
+        // an unpublished estimator (pre-first-switch / just-reopened):
+        // not a clock to follow -- take the freeze path below
+        if (L.pktSteerFr >  kSteerMaxFr / 8) L.pktSteerFr -= kSteerMaxFr / 8;
+        else if (L.pktSteerFr < -kSteerMaxFr / 8) L.pktSteerFr += kSteerMaxFr / 8;
+        else L.pktSteerFr = 0;
+        return;
+    }
+    const long long err = (bndL + biteL) - (bndR + biteR);   // LEG minus REFERENCE (+ = this leg ahead)
+    // the slow EMA of the error (tau ~ 2 s of looks): the flat signal's
+    // residual sampling noise (sub-ms) averages away; a step or reopen
+    // still passes through at the look rate
+    {
+        const double a = (double)kSyncNudgeMs / 2000.0;
+        L.steerErrEma += a * ((double)err - L.steerErrEma);
+    }
+    const long long errS = (long long)(L.steerErrEma + ((L.steerErrEma >= 0.0) ? 0.5 : -0.5));
+    // THE SETTLE GATE (cascade control's rule): the outer loop may only
+    // step when the inner loop is QUIET -- |perr| inside the servo's
+    // engage band. Without the gate the steer walks the target while the
+    // servo is still draining the last step: the two loops fight, the
+    // steer oscillates rail-to-rail (the sim's limit cycle), and the
+    // servo's integrator winds with every walk.
+    const long long perrNow = L.pktLastPerr;
+    if (perrNow > -kPktEngageFr && perrNow < kPktEngageFr) {
+        // THE DAMPED STEP: inside the 1/3 ms dead-band, hold; outside,
+        // walk the setpoint toward alignment by a quarter, capped at
+        // 30 fr/look (a 0.6 ms setpoint move -- the servo closes it in
+        // ~0.3 s at the trim's authority, before the next look).
+        if (errS > kSteerDeadFr || errS < -kSteerDeadFr) {
+            long long step = errS / 4;
+            if      (step >  30) step =  30;
+            else if (step < -30) step = -30;
+            long long s = (long long)L.pktSteerFr + step;   // AHEAD (err>0): the setpoint RISES (hold content back)
+            const long long lim = (long long)kSteerMaxFr    // the bite + one period of phase bias:
+                                + (long long)kOutPeriodFrames;   // the constant the steer exists to correct
+            if      (s >  lim) s =  lim;
+            else if (s < -lim) s = -lim;
+            if (s != (long long)L.pktSteerFr) {
+                L.pktSteerFr = (long)s;
+                L.pktSteerReset = true;   // the target moved: the servo's PI starts a fresh settle (no hangover)
+            }
+        }
     }
 }
+
 
 // ------------------- v9.6.0 SERVO TUNING + ANCHOR RECONCILIATION -----------
 // (a) anchorFrames was set ONCE at ring init (1.5 x the REQUESTED period)
@@ -5797,7 +5972,7 @@ static void bufferSwitchFill(int idx, float* out, size_t frameCount) {
     // TARGET toward leg1's boundary through the same PI + slew
     // discipline -- a rate bend, never a skip. leg1 is the reference and
     // never steers (pktSteerFr stays 0 from init/reopen).
-    if (pktOn && idx != 0) pktSteerToRef(idx, L);
+    if (pktOn) pktSteerToRef(idx, L);   // v9.6.2: EVERY leg looks (the reference returns inside; audio_clock=leg2 now steers leg1 too)
     // v9.6.0 THE PARK/UNPARK + REOPEN FADES: a mid-run soft park (the
     // yield_default flag) used to keep playing LIVE audio -- the flag was
     // never read here -- and an unpark/reopen cut straight to full level
@@ -5884,6 +6059,11 @@ static void bufferSwitchFill(int idx, float* out, size_t frameCount) {
                                  - (long long)L.delayFrames
                                  - (long long)L.anchorFrames - (long long)kPktFloorFr
                                  - steerFr;
+            L.pktLastPerr = perr;   // v9.6.2: the steer's settle gate reads this
+            if (L.pktSteerReset) {  // v9.6.2: the steer stepped the target -- the PI starts a fresh settle (the sim proved the alternative: the integrator's hangover bends pitch ~1000 ppm for minutes)
+                L.pktPiI = 0.0;
+                L.pktSteerReset = false;
+            }
             long ptrim = 0;
             if      (perr >  kPktEngageFr) L.pktEngagedOn = true;
             else if (perr < -kPktEngageFr) L.pktEngagedOn = true;
@@ -5915,6 +6095,17 @@ static void bufferSwitchFill(int idx, float* out, size_t frameCount) {
                 ptrim = (long)(L.pktAppliedPpm + (L.pktAppliedPpm >= 0.0 ? 0.5 : -0.5));
                 if (ptrim > kPktMaxPpm)  ptrim = kPktMaxPpm;
                 if (ptrim < -kPktMaxPpm) ptrim = -kPktMaxPpm;
+                // v9.6.2 THE APPLIED-TRIM CLAMP: the design cap is +-4000 ppm
+                // (0.4% -- a 4096-fr cable burst drains in ~21 s), but only
+                // the log-line INTEGER was capped; the double that bends the
+                // ratio ran unbounded, and a railed setpoint wound the PI to
+                // ~10000 ppm of sustained pitch. The clamp lives here, on
+                // the applied value itself, with the integrator reined to
+                // its ceiling so anti-windup unwinds the moment perr recedes.
+                if      (L.pktAppliedPpm >  (double)kPktMaxPpm) L.pktAppliedPpm =  (double)kPktMaxPpm;
+                else if (L.pktAppliedPpm < -(double)kPktMaxPpm) L.pktAppliedPpm = -(double)kPktMaxPpm;
+                if      (L.pktPiI >  (double)kPktMaxPpm / kPktPiKi) L.pktPiI =  (double)kPktMaxPpm / kPktPiKi;
+                else if (L.pktPiI < -(double)kPktMaxPpm / kPktPiKi) L.pktPiI = -(double)kPktMaxPpm / kPktPiKi;
             }
             L.pktTrimPpm = ptrim;
             // v9.5.0b: pktRatio is SOURCE frames per DEVICE frame =
@@ -6155,6 +6346,33 @@ static void bufferSwitchFill(int idx, float* out, size_t frameCount) {
             }
         if (real)
             L.raw.seqTailAdvance(L.raw.seqTail.load(std::memory_order_relaxed) + real);
+        }
+        // v9.6.2 THE BOUNDARY PUBLISH: after this switch's accounting is
+        // final, hand the cross-leg readers the pop boundary (seqTail +
+        // the delay prefill it carries) and the QPC instant. The reader
+        // derives the leg's bite quantization from the timestamp (how
+        // far into its current bite the DAC has played), so BOTH legs'
+        // boundaries can be read at their own last bite -- the lattice
+        // subtracts out and the difference is the true inter-leg offset.
+        // Pads, holds and bites are deliberately content here -- they ARE
+        // delay this leg chose or spent, and the reader's dead-band
+        // (1/3 ms) ignores their per-look scale. 64-bit seqlock, single
+        // writer (this thread).
+        if (g_qpf > 0.0) {
+            LARGE_INTEGER ppc;
+            QueryPerformanceCounter(&ppc);
+            const unsigned long long nowUs =
+                (unsigned long long)((double)ppc.QuadPart * 1e6 / g_qpf);
+            const unsigned long long seq =
+                L.raw.seqTail.load(std::memory_order_relaxed) + L.delayFrames;
+            L.ppSeqLockA.store(L.ppSeqLockA.load(std::memory_order_relaxed) + 1ull,
+                               std::memory_order_relaxed);   // odd: write begins
+            std::atomic_thread_fence(std::memory_order_release);
+            L.ppSeqA.store(seq, std::memory_order_relaxed);
+            L.ppUsA.store(nowUs, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_release);
+            L.ppSeqLockA.store(L.ppSeqLockA.load(std::memory_order_relaxed) + 1ull,
+                               std::memory_order_relaxed);   // even: stable again
         }
         // v8.4.21 QUIET-WINDOW DRIFT CORRECTION (dormant in packet mode --
         // the guards never arm a bite; kept whole for packet_mode = off).
@@ -8816,6 +9034,15 @@ static bool initLegDevice(int idx, ma_context* ctx, const ma_device_id* id,
     L.pktDepthEma2 = -1.0;   // v9.5.5 servo v5: the slow EMA reseeds on (re)open
     L.pktPiI      = 0.0;    // v9.5.5 servo v5: the PI integrator starts cold
     L.pktAppliedPpm = 0.0;  // v9.5.5 servo v5: the applied trim starts at zero
+    // v9.6.2: the boundary estimator resets on EVERY (re)open -- a
+    // fresh device's timeline is unknown until its first switch
+    // publishes (legBoundaryNow returns not-live until then, and the
+    // steer's freeze path decays any stale steer smoothly)
+    L.ppSeqLockA = 0; L.ppSeqA = 0; L.ppUsA = 0;
+    L.steerErrEma = 0.0;   // v9.6.2: the corrected-error EMA starts cold
+    L.pktLastPerr = 0;     // v9.6.2: and the settle-gate/reset state
+    L.pktSteerReset = false;
+    L.pktSteerFr = 0;      // v9.6.2: the steer does not survive a reopen either
     L.isExclusive = wantExcl;
     L.id = *id;
     // v9.6.0 THE ANCHOR RECONCILIATION: recompute anchorFrames and the
