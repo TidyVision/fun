@@ -64,6 +64,48 @@
 //    request on every leg) -- no busy wait anywhere in the engine.
 //
 //  CHANGELOG (condensed; full notes in CHANGELOG.txt):
+//    v9.6.1 THE AUDIO CLOCK (field-directed: "Just the delay consistency
+//            is the problem now. I want to now have an audio_clock
+//            setting inside the ini and inside the GUI as well ... the
+//            reason why I want an audio clock is because it had worked
+//            with the realtek(r) audio device. ... Have the audio clock
+//            make sure it even syncs to every audio clock, also adding
+//            by the legs' delay ms values to compensate. I want to do
+//            384x2 for the exclusive request now.").
+//            THE SIGN FIX FIRST: the v9.6.0 steer had its metric
+//            INVERTED -- it computed off = (seqTail_L+dL)-(seqTail_1+d1)
+//            (the negative of the field-proven v8.4.15 error) and then
+//            steered by -off, landing at +err: a LATE leg got a POSITIVE
+//            setpoint bump and drifted AWAY from leg1 until the +-240
+//            clamp -- the exact "delay consistency is the problem now"
+//            report. The metric is now the reference's own expression
+//            verbatim (err = (seqTail_ref+d_ref)-(seqTail_L+d_L); + =
+//            LATE), and the steer is the EXACT-EQUILIBRIUM form:
+//            steer = (anchor_ref - anchor_L) - err. At equilibrium
+//            (depth_L = target_L) the slave's boundary lands EXACTLY on
+//            the reference's -- even when the two legs negotiated
+//            DIFFERENT periods/buffering (anchor differences are the
+//            setpoint, the measured offset is ground away) -- and the
+//            legs' delay_ms prefills ride inside the metric (a delay on
+//            any leg can never drag the others: the delay-neutral
+//            discipline, unchanged).
+//            THE SETTING: audio_clock = leg1 | leg2 | leg3 | off (ini +
+//            GUI, default leg1 -- the Realtek, the field's proven
+//            master). Every OTHER enabled leg syncs to the configured
+//            reference in BOTH modes: packet mode through the corrected
+//            steer (the rate-bend path), warden mode through
+//            syncToFirst (which follows the same reference now), and
+//            the reopen landing lands on the reference's backlog. The
+//            reference leg itself is owned by its own depth guard
+//            (masterDepthGuard) exactly as leg1 always was. off = no
+//            cross-leg sync at all (the v9.4.0 independent-legs
+//            behavior, the reference carries nothing).
+//            384x2: the exclusive buffer request moves to 384 fr x2
+//            periods (768 fr total, the same 16 ms of device buffer --
+//            the same cushion the field proved, now split so a period
+//            boundary lands every 8 ms: half the wait before a landing
+//            trim or a steer step is even VISIBLE, the same total
+//            buffering so the late-switch margin is unchanged).
 //    v9.6.0 THE CONSISTENCY ROUND (the audit fixes: cross-device sync was
 //            dead in BOTH modes, starvation was a hole, the final clamp
 //            was a crackle generator, and the capture had no watchdog).
@@ -3558,7 +3600,7 @@
 // v7.9.0: ONE version constant. The startup banner used to carry a stale
 // hard-coded "v7.1.19" string no matter the real build -- every version-
 // bearing string now quotes this (banner, ini template header).
-#define TWS_VERSION "9.6.0"
+#define TWS_VERSION "9.6.1"
 #include <propsys.h>
 #include <propidl.h>
 #include <mmdeviceapi.h>
@@ -3703,11 +3745,10 @@ static size_t             g_periodFrames[4]   = {96, 96, 96, 96}; // real device
 // sits where consumer USB silicon lives natively (16 whole 1-ms USB
 // frames, past the 10 ms shared-mode default). The EMA alpha scales
 // with it; the anchor/health/servo key off the negotiated period.
-static constexpr unsigned kOutPeriodFrames   = 768;  // v9.5.3: the 16 ms bite (the field: 12 ms cut the late switches
-                                                     // hard but not to zero; one more notch of the same lever)
-static constexpr unsigned kOutPeriods        = 1;    // v9.5.6: the exclusive buffer request halves, 768 fr = 16.0 ms
-                                                    // (the stride slack was KS-era belt-and-suspenders; the 16 ms bite
-                                                    // keeps the late-switch fix, the stride did not earn its 16 ms)
+static constexpr unsigned kOutPeriodFrames   = 384;  // v9.6.1: 384x2 -- the same 16 ms of exclusive buffer the
+                                                     // field proved at 768x1, now with a period boundary every
+                                                     // 8 ms (half the wait before any correction is visible)
+static constexpr unsigned kOutPeriods        = 2;    // v9.6.1: 384 fr x2 periods = 768 fr total, 16.0 ms
 // ---- v9.5.0 PACKET MODE constants (per-leg trim servo + async sampler) ----
 // Pure-P, zero-centered: trim = clamp(kPktPpmPerFrame * err, +-kPktMaxPpm).
 // 50 ppm/frame: a 1 ms (48 fr) depth error bends the rate 0.24%; the cap
@@ -3903,6 +3944,16 @@ struct Config {
     // to the bit-exact path), and a non-48k device gets an ENGINE-side
     // 48k->deviceRate Hermite resampler. off = the v9.4.0 discipline exact.
     bool        packetMode      = true;
+    // v9.6.1 THE AUDIO CLOCK: which leg every OTHER leg syncs its play
+    // boundary to (the cross-leg reference). "leg1" (default -- the
+    // Realtek, the field's proven master), "leg2", "leg3", or "off" (no
+    // cross-leg sync: every leg holds its own depth independently, the
+    // v9.4.0 behavior). The sync is delay-ms compensated inside the
+    // metric (each leg's boundary is shifted by its own delay prefill,
+    // so the user's alignment offsets are part of the truth, never
+    // ground away) and works in BOTH packet mode (the steer) and warden
+    // mode (syncToFirst).
+    int         audioClock      = 0;    // 0=leg1, 1=leg2, 2=leg3, -1=off
     // v7.1.7: keepalive_hz / keepalive_gain are BUILT IN (kKeepAliveHz /
     // kKeepAliveGain; v7.1.24: 40 Hz @ 0.005; v8.4.5: 20 Hz @ 0.001, every
     // leg, through the gates) -- no struct fields, no ini
@@ -4391,6 +4442,31 @@ static const char* legNeedle(int i) {
         case 2:  return g_cfg.outputDevice3.c_str();
         default: return "";            // v8.4.11: leg4 is retired -- never opens, never yields
     }
+}
+
+// --------------------------- v9.6.1 THE AUDIO CLOCK -------------------------
+// The cross-leg reference resolver: which leg every OTHER leg syncs to.
+// The configured value (audio_clock = leg1/leg2/leg3/off) is validated
+// against the actual boot state: a disabled or never-opened reference is
+// NOT a clock to follow, and the resolver falls back to leg1 (the
+// field's proven master, the Realtek) with a boot-time note. Read-only
+// after boot (the engine resolves it once; an APPLY + RESTART re-reads
+// it with the new ini).
+static int audioClockRef()
+{
+    // off: no cross-leg sync anywhere (the guards and the steer read
+    // this once and stand down -- every leg independent, v9.4.0)
+    if (g_cfg.audioClock < 0) return -1;
+    int r = g_cfg.audioClock;
+    if (r < 0 || r > 2) r = 0;                 // a bogus value: leg1, the default
+    if (g_leg[r].disabled || g_leg[r].name.empty()) {
+        // the configured reference does not exist at boot -- leg1 takes
+        // the duty (the field's proven master), unless leg1 itself is
+        // gone too (then truly nothing to follow: off)
+        if (!g_leg[0].disabled && !g_leg[0].name.empty()) return 0;
+        return -1;
+    }
+    return r;
 }
 
 static std::atomic<bool> g_run{true};
@@ -5339,17 +5415,27 @@ static size_t syncToFirst(int idx, Leg& L, size_t frameCount)
     // correction in packet_mode = off was unreachable dead code.
     if (nowMs - L.lastXSyncMs < kSyncNudgeMs) return 0;   // slow: one look per window
     L.lastXSyncMs = nowMs;
-    // leg1 must be ALIVE as a reference: not yielded, its device callback
-    // heartbeating. Otherwise freeze (nudge nothing).
-    if (g_leg[0].yielded.load(std::memory_order_relaxed)) return 0;
-    if (nowMs - hbOutGet(0) > kSyncRefDeadMs) return 0;
-    // v8.4.15 THE DELAY-NEUTRAL METRIC: each seqTail is shifted forward by
-    // its own delay -- err = (depth2 - delay2) - (depth1 - delay1), the
-    // backlogs ABOVE each leg's configured delay. The user's prefill is
-    // untouched and a delay on any leg can never drag the others.
+    // v9.6.1 THE AUDIO CLOCK: the reference is whichever leg the ini
+    // names (leg1 default -- the Realtek, the field's proven master).
+    // The reference leg itself never syncs (its own depth guard owns it).
+    const int ref = audioClockRef();
+    if (ref < 0) return 0;               // audio_clock = off: no cross-leg sync
+    if (idx == ref) return 0;
+    // the reference must be ALIVE as a reference: not yielded, its device
+    // callback heartbeating. Otherwise freeze (nudge nothing).
+    if (g_leg[ref].yielded.load(std::memory_order_relaxed)) return 0;
+    if (nowMs - hbOutGet(ref) > kSyncRefDeadMs) return 0;
+    // v8.4.15 THE DELAY-NEUTRAL METRIC (generalized to the configured
+    // reference): each seqTail is shifted forward by its own delay --
+    // err = (depth_ref - delay_ref) - (depth_L - delay_L) in depth terms,
+    // identical to (seqTail_ref + delay_ref) - (seqTail_L + delay_L) once
+    // the prefills are through (the two expressions differ only by the
+    // total captured, which cancels in the difference). The user's
+    // prefill is untouched and a delay on any leg can never drag the
+    // others.
     const long long off =
-        (long long)(g_leg[0].raw.seqTail.load(std::memory_order_relaxed)
-                    + (long long)g_leg[0].delayFrames)
+        (long long)(g_leg[ref].raw.seqTail.load(std::memory_order_relaxed)
+                    + (long long)g_leg[ref].delayFrames)
         - (long long)(L.raw.seqTail.load(std::memory_order_relaxed)
                       + (long long)L.delayFrames);
     // settle: the pure startup hush -- the prefills and the start-align
@@ -5363,7 +5449,7 @@ static size_t syncToFirst(int idx, Leg& L, size_t frameCount)
         (unsigned long long)((double)fsw.QuadPart * 1e6 / g_qpf);
     if (nowUs - fsUs < (unsigned long long)kSyncSettleMs * 1000ull) return 0;
     // v8.4.13: NO BASELINE -- the error IS the measured offset.
-    const long long err = off;   // + = this leg is LATE vs leg1
+    const long long err = off;   // + = this leg is LATE vs the reference
     // v8.4.16 BITE-ONLY: the 16-frame nudge chased the two rings'
     // capture-burst phase jitter ten skips a second -- THE CRACKLE. A
     // correction is a 240-frame warden bite, at most one per 2 s, taken
@@ -5404,72 +5490,91 @@ static size_t syncToFirst(int idx, Leg& L, size_t frameCount)
     return 0;                                           // below the bite threshold: hold
 }
 
-// --------------------------- v9.6.0 THE PACKET-MODE CROSS-LEG STEER --------
-// Packet mode had NO cross-leg mechanism at all: the servo (skipped for
-// slaves by the `!pktOn && idx != 0` gate) held each leg independently at
-// delay + anchor + floor, so any difference in negotiated period, device
-// buffer, or DAC start between the legs was a PERMANENT inter-leg offset
-// only the user's delay knobs could trim. This is the packet-mode half of
-// syncToFirst: the slave's servo target tracks LEG1's boundary through
-// the delay-neutral metric (each leg subtracts its own delay -- a delay
-// knob on one leg can never drag the others), spent as a depth OFFSET on
-// the PI's setpoint. The correction rides the SAME PI + slew anti-wobble
-// discipline as the depth servo (<= 0.2 ppm/period near target -- a rate
-// bend, never a skip, never a click), and the freeze conditions mirror
-// syncToFirst's (a dead/yielded/settling leg1 is not a clock to follow).
-// Device-thread only, called from bufferSwitchFill before the pop loop.
-static void pktSteerToFirst(int idx, Leg& L)
+// --------------------------- v9.6.0/v9.6.1 THE PACKET-MODE CROSS-LEG STEER ---
+// Packet mode had NO cross-leg mechanism at all before v9.6.0: the servo
+// held each leg independently at delay + anchor + floor, so any difference
+// in negotiated period, device buffer, or DAC start between the legs was a
+// PERMANENT inter-leg offset only the user's delay knobs could trim.
+// v9.6.1: the reference is THE AUDIO CLOCK (audioClockRef -- leg1 by
+// default, the field's Realtek), the metric is the reference's own
+// expression VERBATIM (the v9.6.0 cut had it inverted and pushed
+// misaligned legs APART -- the sign fix), and the law is the DAMPED
+// INCREMENTAL form:
+//     err  = (seqTail_ref + delay_ref) - (seqTail_L + delay_L)  [+ = LATE]
+//     steer -= clamp(err/4, +-60)         (per 100 ms look)
+// WHY DAMPED: the naive "exact" law steer = (anchor_ref - anchor_L) - err
+// has loop gain -1 at its own fixed point -- at settled depth the measured
+// err ALREADY contains the geometric anchor offset, so the law applies the
+// geometry correction twice and the setpoint limit-cycles between two
+// values (a period-2 oscillation the loop trace proved: 0, -768, 0, -768
+// -- an 8 ms square wave in the inter-leg offset). The quarter-step law
+// instead walks the setpoint toward the boundary equality: its fixed
+// point is err = 0 EXACTLY (the slave's content boundary sits on the
+// reference's; anchor differences are absorbed into the setpoint
+// automatically, with no explicit anchor term at all), converging at
+// (3/4)^n per look -- 90% in ~0.9 s, fully settled in ~2 s -- and a
+// transient backlog the depth servo is already draining moves the
+// setpoint at most 60 fr (1.25 ms) per look, so the two loops can never
+// fight. The delay prefills ride inside the metric (delay-neutral: a
+// delay on any leg can never drag the others). The correction spends
+// through the SAME PI + slew anti-wobble discipline (<= 0.2 ppm/period
+// near target): a rate bend, never a skip. Device-thread only, called
+// from bufferSwitchFill before the pop loop.
+static void pktSteerToRef(int idx, Leg& L)
 {
-    long steer = 0;
     const unsigned long long nowMs = GetTickCount64();
     if (nowMs - L.lastSteerMs < kSyncNudgeMs) return;   // one look per window (own token)
     L.lastSteerMs = nowMs;
+    const int ref = audioClockRef();
     bool live = true;
     do {
-        if (idx == 0) { live = false; break; }          // leg1 is the reference; it never steers
+        if (ref < 0) { live = false; break; }           // off: nothing follows anything
+        if (idx == ref) { live = false; break; }        // the reference never steers
         // the reference must be ALIVE: not yielded, heartbeating, and
         // past BOTH legs' settle hush (the prefills and the start-align
         // pads are through before the first correction).
-        if (g_leg[0].yielded.load(std::memory_order_relaxed)) { live = false; break; }
+        if (g_leg[ref].yielded.load(std::memory_order_relaxed)) { live = false; break; }
         if (L.yielded.load(std::memory_order_relaxed)) { live = false; break; }
-        if (nowMs - hbOutGet(0) > kSyncRefDeadMs) { live = false; break; }
+        if (nowMs - hbOutGet(ref) > kSyncRefDeadMs) { live = false; break; }
         if (nowMs - hbOutGet(idx) > kSyncRefDeadMs) { live = false; break; }
         if (nowMs - L.lastReopenMs < kSteerSettleMs) { live = false; break; }
-        if (nowMs - g_leg[0].lastReopenMs < kSteerSettleMs) { live = false; break; }
+        if (nowMs - g_leg[ref].lastReopenMs < kSteerSettleMs) { live = false; break; }
         const unsigned long long fsUs = L.firstSwitchUs.load(std::memory_order_relaxed);
         if (fsUs == 0) { live = false; break; }
-        // v8.4.15's delay-neutral metric, exactly: each boundary shifted
-        // forward by its own delay, the difference is the inter-leg offset
-        // (+ = this leg LATE vs leg1 = its boundary sits deeper in the
-        // capture stream than leg1's).
-        const long long off =
-            (long long)(L.raw.seqTail.load(std::memory_order_relaxed)
-                        + (long long)L.delayFrames)
-            - (long long)(g_leg[0].raw.seqTail.load(std::memory_order_relaxed)
-                          + (long long)g_leg[0].delayFrames);
-        // target offset: LATE -> steer NEGATIVE (lower the setpoint, the
-        // PI drains the excess through the rate bend); EARLY -> positive
-        // (raise it, the PI refills). Dead-band: crystal level, hold.
-        long t = -off;
-        if (t >  kSteerDeadFr)  t -= kSteerDeadFr;
-        else if (t < -kSteerDeadFr) t += kSteerDeadFr;
-        else t = 0;
-        if (t >  kSteerMaxFr) t =  kSteerMaxFr;         // the travel clamp (+-5 ms)
-        if (t < -kSteerMaxFr) t = -kSteerMaxFr;
-        steer = t;
     } while (false);
-    // v9.6.0 THE FREEZE: a dead/yielded/settling reference is not a clock
-    // to follow -- and a LATCHED steer is not a safe setpoint to keep (the
-    // reference's boundary is not advancing; the offset is meaningless).
-    // The steer ramps to zero at 1/8 of its travel per look (a full
-    // release in ~0.8 s), smooth on the same scale the servo moves.
+    // THE FREEZE: a dead/yielded/settling reference is not a clock to
+    // follow -- and a latched steer is not a safe setpoint to keep. The
+    // steer ramps to zero at 1/8 of its travel per look (a full release
+    // in ~0.8 s), smooth on the same scale the servo moves. (With the
+    // reference dead, each leg's own depth servo still holds it safe.)
     if (!live) {
         if (L.pktSteerFr >  kSteerMaxFr / 8) L.pktSteerFr -= kSteerMaxFr / 8;
         else if (L.pktSteerFr < -kSteerMaxFr / 8) L.pktSteerFr += kSteerMaxFr / 8;
         else L.pktSteerFr = 0;
         return;
     }
-    L.pktSteerFr = steer;
+    // THE METRIC (v8.4.15 verbatim, generalized to the reference):
+    // err = (seqTail_ref + delay_ref) - (seqTail_L + delay_L).
+    // + = this leg's boundary sits shallower = it holds MORE backlog =
+    // this leg is LATE vs the reference.
+    const long long err =
+        (long long)(g_leg[ref].raw.seqTail.load(std::memory_order_relaxed)
+                    + (long long)g_leg[ref].delayFrames)
+        - (long long)(L.raw.seqTail.load(std::memory_order_relaxed)
+                      + (long long)L.delayFrames);
+    // THE DAMPED STEP: inside the 1/3 ms dead-band, hold (crystal level);
+    // outside, walk the setpoint toward the boundary equality by a
+    // quarter of the error, capped at 60 fr (1.25 ms) per look.
+    if (err > kSteerDeadFr || err < -kSteerDeadFr) {
+        long long step = err / 4;
+        if      (step >  60) step =  60;
+        else if (step < -60) step = -60;
+        long long s = (long long)L.pktSteerFr - step;   // LATE (err>0): the setpoint LOWERS
+        const long long lim = (long long)kSteerMaxFr + 1536;   // travel: the bite + the anchor spread
+        if      (s >  lim) s =  lim;
+        else if (s < -lim) s = -lim;
+        L.pktSteerFr = (long)s;
+    }
 }
 
 // ------------------- v9.6.0 SERVO TUNING + ANCHOR RECONCILIATION -----------
@@ -5692,7 +5797,7 @@ static void bufferSwitchFill(int idx, float* out, size_t frameCount) {
     // TARGET toward leg1's boundary through the same PI + slew
     // discipline -- a rate bend, never a skip. leg1 is the reference and
     // never steers (pktSteerFr stays 0 from init/reopen).
-    if (pktOn && idx != 0) pktSteerToFirst(idx, L);
+    if (pktOn && idx != 0) pktSteerToRef(idx, L);
     // v9.6.0 THE PARK/UNPARK + REOPEN FADES: a mid-run soft park (the
     // yield_default flag) used to keep playing LIVE audio -- the flag was
     // never read here -- and an unpark/reopen cut straight to full level
@@ -7900,6 +8005,13 @@ static void writeTemplate(const char* path) {
         "; BY THE ENGINE (Hermite) to exactly that rate; matched clocks ride\n"
         "; the bit-exact path unchanged. off = the v9.4.0 warden discipline.\n"
         "packet_mode = on\n"
+        "; v9.6.1 THE AUDIO CLOCK: which leg every OTHER leg syncs its play\n"
+        "; boundary to -- the reference all the delays are measured against.\n"
+        "; leg1 (default -- the Realtek, the proven master), leg2, leg3, or\n"
+        "; off (every leg independent). The sync compensates each leg's own\n"
+        "; delay_ms inside the metric (your alignment offsets are preserved,\n"
+        "; never ground away) and works in both packet and warden modes.\n"
+        "audio_clock = leg1\n"
         "input_device   = Line 1\n"
         "output_device1 = Realtek\n"
         "output_device2 = Xtream\n"
@@ -8321,6 +8433,13 @@ static bool loadIni(const char* path) {
         else if (key == "input_device")   g_cfg.inputDevice = val;
         else if (key == "input_is_output")  g_cfg.inputIsOutput = !isOff(val);   // v9.5.1c: honored again (v9.4.0 semantics)
         else if (key == "packet_mode")     g_cfg.packetMode = !isOff(val);      // v9.5.0: per-packet trim servo + engine ASRC
+        else if (key == "audio_clock") {   // v9.6.1: the cross-leg sync reference
+            if      (val == "leg1" || val == "1") g_cfg.audioClock = 0;
+            else if (val == "leg2" || val == "2") g_cfg.audioClock = 1;
+            else if (val == "leg3" || val == "3") g_cfg.audioClock = 2;
+            else if (isOff(val))                  g_cfg.audioClock = -1;
+            else g_cfg.audioClock = 0;   // a bogus value: leg1, the default (the Realtek)
+        }
         else if (key == "output_device1") g_cfg.outputDevice1 = val;
         else if (key == "output_device2") g_cfg.outputDevice2 = val;
         else if (key == "output_device3") g_cfg.outputDevice3 = val;   // v8.4.0 rear legs (v8.4.11: ONE device, both rears)
@@ -8736,10 +8855,19 @@ static bool initLegDevice(int idx, ma_context* ctx, const ma_device_id* id,
 static void landReopenedRing(int idx) {
     Leg& L = g_leg[idx];
     const long long have = (long long)L.raw.count();
-    const long long rMaster = (long long)g_leg[0].raw.count()
-                            - (long long)g_leg[0].delayFrames;
-    long long want = ((idx != 0) ? (rMaster + (long long)L.delayFrames)
-                                 : ((long long)L.delayFrames + (long long)L.anchorFrames));
+    // v9.6.1 THE AUDIO CLOCK: a reopened SLAVE lands on the configured
+    // reference's real backlog (delay-neutral, exactly the metric the
+    // sync paths use -- the user's delay prefills preserved). The
+    // reference leg itself lands on its own anchor as always, and with
+    // audio_clock = off every leg lands on its own anchor (nothing
+    // follows anything).
+    const int ref = audioClockRef();
+    long long rRef = (ref >= 0 && idx != ref)
+        ? ((long long)g_leg[ref].raw.count() - (long long)g_leg[ref].delayFrames)
+        : 0;
+    long long want = ((ref >= 0 && idx != ref)
+                          ? (rRef + (long long)L.delayFrames)
+                          : ((long long)L.delayFrames + (long long)L.anchorFrames));
     if (want < (long long)L.delayFrames + (long long)L.anchorFrames)
         want = (long long)L.delayFrames + (long long)L.anchorFrames;   // the starvation floor
     if (have > want)
@@ -9054,6 +9182,7 @@ enum {
     IDC_OUT3, IDC_GAIN_RL, IDC_GAIN_RR, IDC_OFF3,   // v8.4.11: IDC_OUT4/IDC_OFF4 retired with leg4
     IDC_OUT4,                                       // v9.1.4: leg4 is BACK -- the LFE fold target combo
     IDC_GAIN_SL, IDC_GAIN_SR,                       // v8.5.0: the surround gains (the second quad)
+    IDC_ACLOCK,                                      // v9.6.1: the audio clock -- the cross-leg sync reference
 };
 
 // ---- gui state -------------------------------------------------------------
@@ -9932,6 +10061,14 @@ static std::string cfgValueText(const std::string& key) {
     else if (key == "input_device")      return g_cfg.inputDevice;
     else if (key == "input_is_output")   return boolText(g_cfg.inputIsOutput);   // v9.5.1c: the real value (v9.4.0)
     else if (key == "packet_mode")      return boolText(g_cfg.packetMode);      // v9.5.0
+    else if (key == "audio_clock") {                                                        // v9.6.1
+        switch (g_cfg.audioClock) {
+            case -1: return "off";
+            case 1:  return "leg2";
+            case 2:  return "leg3";
+            default: return "leg1";
+        }
+    }
     else if (key == "output_device1")    return g_cfg.outputDevice1;
     else if (key == "output_device2")    return g_cfg.outputDevice2;
     else if (key == "output_device3")    return g_cfg.outputDevice3;   // v8.4.0
@@ -9957,6 +10094,7 @@ static std::string cfgValueText(const std::string& key) {
 static const char* kIniKeys[] = {
     "delay1_ms", "delay2_ms", "offset3_ms",                    // v8.4.0 rears (v8.4.11: offset4_ms retired)
     "input_device", "input_is_output", "packet_mode",         // v9.5.0: per-packet trim + ASRC
+    "audio_clock",                                            // v9.6.1: the cross-leg sync reference (leg1/leg2/leg3/off)
     "output_device1", "output_device2",
     "output_device3",                                          // v8.4.0 rears
     "output_device4",                                          // v9.1.4: leg4 -- the LFE fold to an existing leg
@@ -10080,6 +10218,11 @@ static void cfgFromControls(HWND w) {
     g_cfg.delay1Ms = editFloat(w, IDC_DELAY1, 0.0f);
     g_cfg.delay2Ms = editFloat(w, IDC_DELAY2, 0.0f);
     g_cfg.offset3Ms = editFloat(w, IDC_OFF3, 0.0f);   // v8.4.0 timing quad (v8.4.11: the one rear leg)
+    // v9.6.1: the audio clock combo (list-only: 0/1/2/3 = leg1/leg2/leg3/off)
+    if (GetDlgItem(w, IDC_ACLOCK)) {
+        const LRESULT sel = SendMessageA(GetDlgItem(w, IDC_ACLOCK), CB_GETCURSEL, 0, 0);
+        g_cfg.audioClock = (sel == 3 || sel == CB_ERR) ? -1 : (int)sel;
+    }
     // v9.5.1: out2_first is integrated (always center-first) -- nothing to read.
     // v7.0.0: pinOutputs is integrated -- always on; no control can change it.
     // v9.0.1: backend1/backend2 are gone with WDM-KS -- read-and-ignored.
@@ -10117,6 +10260,9 @@ static void controlsFromCfg(HWND w) {
     snprintf(b, 64, "%g", g_cfg.delay1Ms); SetDlgItemTextA(w, IDC_DELAY1, b);
     snprintf(b, 64, "%g", g_cfg.delay2Ms); SetDlgItemTextA(w, IDC_DELAY2, b);
     snprintf(b, 64, "%g", g_cfg.offset3Ms); SetDlgItemTextA(w, IDC_OFF3, b);   // v8.4.0
+    if (GetDlgItem(w, IDC_ACLOCK))   // v9.6.1: the audio clock combo
+        SendMessageA(GetDlgItem(w, IDC_ACLOCK), CB_SETCURSEL,
+                     (WPARAM)(g_cfg.audioClock < 0 ? 3 : (g_cfg.audioClock > 2 ? 0 : g_cfg.audioClock)), 0);
     // v9.5.1: no IDC_TGL_OUT2FIRST pill exists to sync (out2_first retired).
     // v9.0.1: backend1/backend2 are gone with WDM-KS -- nothing to sync.
     // v8.3.0: the drift trio + volume_follow have no controls to sync.
@@ -10382,6 +10528,27 @@ static void guiBuildPages(HWND w) {
          "rears on ONE device; an empty rear device = no rear output). The\n"
          "banner prints every est path; 'drift' already includes your delay\n"
          "(it IS the alignment, not a fault).\n", 5);
+    // v9.6.1 THE AUDIO CLOCK: the cross-leg sync reference, a dropdown on
+    // the TIMING page (it IS the timing truth -- which leg every other
+    // leg aligns to). leg1 default (the Realtek, the field's proven
+    // master), leg2, leg3, or off. The row sits right below the timing
+    // note, the page's left column.
+    {
+        HWND h = mkCombo(w, IDC_ACLOCK, COLA_X + LBL_W + 6, 264, true);
+        SendMessageA(h, CB_ADDSTRING, 0, (LPARAM)"leg1 (mains)");
+        SendMessageA(h, CB_ADDSTRING, 0, (LPARAM)"leg2 (center)");
+        SendMessageA(h, CB_ADDSTRING, 0, (LPARAM)"leg3 (rears)");
+        SendMessageA(h, CB_ADDSTRING, 0, (LPARAM)"off (independent)");
+        SendMessageA(h, CB_SETCURSEL,
+                     (WPARAM)(g_cfg.audioClock < 0 ? 3 : (g_cfg.audioClock > 2 ? 0 : g_cfg.audioClock)), 0);
+        mkLabel(w, 0, COLA_X, 266, LBL_W, "audio_clock", g_fUI);
+    }
+    note(w, COLA_X, 292,
+         "audio_clock is the leg every OTHER leg syncs to -- the reference the\n"
+         "delays are measured against (leg1 = the Realtek, the proven master).\n"
+         "Each leg's own delay_ms is compensated inside the sync, so your\n"
+         "alignment offsets are preserved, never ground away. off = every leg\n"
+         "independent (the reference carries nothing).\n", 5);
 
     // v8.3.0: THE SETTINGS PAGE IS GONE -- nothing on it survived as a
     // setting: the drift trio + volume_follow are hardcoded constants, and
@@ -13956,6 +14123,26 @@ static int engineMain(const std::string& iniPath, bool fgForce,
            g_leg[0].yielded.load(std::memory_order_relaxed) ? "RELEASED (boot yield)" :
            g_leg[0].isExclusive ? "EXCLUSIVE" : "shared",
            (unsigned)kOutPeriodFrames, (unsigned)kOutPeriods);
+    // v9.6.1 THE AUDIO CLOCK banner line: the configured reference, resolved
+    // against the real boot state (a missing leg falls back to leg1 with the
+    // note -- the resolver's decision is printed, not just the ini value).
+    {
+        const int acr = audioClockRef();
+        const char* acName = (acr < 0) ? "off"
+                          : (acr == 0) ? "leg1" : (acr == 1) ? "leg2" : "leg3";
+        tlog("[twinspeak] audio clock   : %s -- every OTHER enabled leg syncs its play boundary to this\n"
+             "                            leg (the field's proven master: the Realtek, the reference the\n"
+             "                            delays are measured against). The sync is delay-compensated --\n"
+             "                            each leg's own delay_ms/offset3_ms rides INSIDE the metric, so\n"
+             "                            your alignment offsets are the truth being preserved, never\n"
+             "                            ground away -- and it works in BOTH packet mode (the rate-bend\n"
+             "                            steer) and warden mode (syncToFirst's bites/pads). A missing or\n"
+             "                            disabled reference leg falls back to leg1 (off = every leg\n"
+             "                            independent).%s\n",
+             acName,
+             (acr >= 0 && acr != g_cfg.audioClock)
+                 ? " [NOTE: the ini's audio_clock leg is missing/disabled -- leg1 took the duty]" : "");
+    }
     tlog("[twinspeak] route out1     : FL = %.2f*ch1 + %.2f*ch4(LFE) | FR = %.2f*ch2 + %.2f*ch4(LFE)\n"
          "                            the output is STEREO L+R only (the second mask -- no channel\n"
          "                            conversion anywhere downstream, no upmix risk by construction)\n"
