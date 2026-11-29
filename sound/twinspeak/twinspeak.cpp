@@ -64,27 +64,6 @@
 //    request on every leg) -- no busy wait anywhere in the engine.
 //
 //  CHANGELOG (condensed; full notes in CHANGELOG.txt):
-//    v9.6.3 FIELD ROUND (three asks):
-//            (a) THE DELAY-COMPENSATED DRIFT: the health line's drift
-//                column (and the warden baseline + err built on it) now
-//                accounts for delay1_ms/delay2_ms -- the delay prefill is
-//                seq-less silence, so the raw seqTail difference carried
-//                the knob as a constant (st0-st1 = delay2Fr - delay1Fr +
-//                trueDrift); each leg's own prefill is added back out and
-//                the column reads the TRUE clock-level difference (0.0 =
-//                matched clocks whatever the knobs say). The warden's
-//                baseline texts updated to say so.
-//            (b) THE TICK TEST AT 0 dBFS: twinspeak-tick-0db.wav -- the
-//                1500 Hz / 7.5 ms burst is peak-normalized to exactly
-//                32767 (the old file was pre-scaled 0.3 = -10.5 dB). The
-//                -0db suffix VERSIONS the generator: the existence gate
-//                writes the full-scale file fresh instead of re-opening a
-//                stale quiet copy (the old twinspeak-tick.wav, if present,
-//                is simply never opened again).
-//            (c) THE audio_clock COMBO now uses the same EDITABLE dropdown
-//                style as the leg1-4 device rows (CBS_DROPDOWN, the dark
-//                edit + list; it was list-only CBS_DROPDOWNLIST). The
-//                four fixed entries and the picked value are unchanged.
 //    v9.6.2 THE PITCH FIX (the field: "the center device sounds like it's
 //            pitched up. Why is this?"). The v9.6.1 steer compared the two
 //            legs' RAW seqTail counters -- but a seqTail advances in
@@ -3665,7 +3644,7 @@
 // v7.9.0: ONE version constant. The startup banner used to carry a stale
 // hard-coded "v7.1.19" string no matter the real build -- every version-
 // bearing string now quotes this (banner, ini template header).
-#define TWS_VERSION "9.6.3"
+#define TWS_VERSION "9.6.2"
 #include <propsys.h>
 #include <propidl.h>
 #include <mmdeviceapi.h>
@@ -8045,21 +8024,13 @@ static std::atomic<long long> g_tickSeq0{-1};      // RETIRED (v9.5.9): the
 static std::atomic<unsigned long long> g_tickEndMs{0};   // RETIRED (v9.5.9):
                                                  // the 4 s auto-end -- the
                                                  // player owns playback now
-// v9.6.3: the burst is 0 dBFS -- peak-normalized to 1.0 (the old 0.3
-// pre-scale made a -10.5 dB test file; the field wants the tick generated
-// at full scale).
 static constexpr size_t kTickPeriod = 24000;       // 500 ms @ 48 kHz = 120 bpm
 static constexpr size_t kTickCount  = 8;           // 8 beats = 4 s, then it stops
 
 // Generate the WAV if it does not exist yet. Returns the full path (or
 // empty on a write failure -- the caller reports it and does NOT open).
 static std::string tickWavPath(const char* iniDir) {
-    // v9.6.3: the -0db suffix versions the generator -- the old 0.3-scale
-    // file (twinspeak-tick.wav, -10.5 dBFS) is a DIFFERENT name, so the
-    // existence gate generates the 0 dBFS file fresh on every machine
-    // instead of re-opening a stale quiet copy (the field's "generated at
-    // 0 db" must reach the disk even where the old file exists).
-    return std::string(iniDir && *iniDir ? iniDir : ".") + "\\twinspeak-tick-0db.wav";
+    return std::string(iniDir && *iniDir ? iniDir : ".") + "\\twinspeak-tick.wav";
 }
 
 static bool tickWavWrite(const std::string& path) {
@@ -8085,30 +8056,14 @@ static bool tickWavWrite(const std::string& path) {
     wr16(34, 16);                   // bits per sample
     memcpy(hdr + 36, "data", 4);  wr32(40, dataBytes);
     fwrite(hdr, 1, sizeof(hdr), f);
-    // v9.6.3 0 dBFS: the burst is generated at unit envelope and then
-    // NORMALIZED by its measured peak (the exact 1.0 range the field
-    // asked for -- a fixed pre-scale could clip the int16 ceiling or land
-    // off-peak; the normalizer guarantees the file's peak is exactly
-    // 32767). The shape is unchanged: 1500 Hz x 2 ms decay, 7.5 ms long.
-    double peak = 0.0;
-    for (size_t ph = 0; ph < nBurst; ++ph) {
-        const double s = sin(kTwoPi * 1500.0 * (double)ph / (double)kSampleRate)
-                       * exp(-(double)ph / (double)kSampleRate / 0.002);
-        const double a = s < 0.0 ? -s : s;
-        if (a > peak) peak = a;
-    }
-    const double burstScale = peak > 0.0 ? 1.0 / peak : 1.0;
     std::vector<short> row(nCh, 0);
     for (size_t fr = 0; fr < nFrames; ++fr) {
         const size_t ph = fr % kTickPeriod;
         const double s  = (ph < nBurst)
-            ? burstScale * sin(kTwoPi * 1500.0 * (double)ph / (double)kSampleRate)
-                        * exp(-(double)ph / (double)kSampleRate / 0.002)
+            ? 0.3 * sin(kTwoPi * 1500.0 * (double)ph / (double)kSampleRate)
+                     * exp(-(double)ph / (double)kSampleRate / 0.002)
             : 0.0;
-        double v = s * 32767.0;
-        if      (v >  32767.0) v =  32767.0;   // the clamp is belt-only (the
-        else if (v < -32768.0) v = -32768.0;   //  normalizer already peaks at 1.0)
-        const short pcm = (short)(s >= 0.0 ? v + 0.5 : v - 0.5);
+        const short pcm = (short)(s > 0.0 ? s * 32767.0 + 0.5 : s * 32767.0 - 0.5);
         // ch1-4 = FL/FR/FC/LFE (the fan-out's kept channels), ch5-8 = 0
         for (int c = 0; c < 4; ++c) row[c] = pcm;
         for (int c = 4; c < (int)nCh; ++c) row[c] = 0;
@@ -10490,9 +10445,7 @@ static void cfgFromControls(HWND w) {
     g_cfg.delay1Ms = editFloat(w, IDC_DELAY1, 0.0f);
     g_cfg.delay2Ms = editFloat(w, IDC_DELAY2, 0.0f);
     g_cfg.offset3Ms = editFloat(w, IDC_OFF3, 0.0f);   // v8.4.0 timing quad (v8.4.11: the one rear leg)
-    // v9.6.1: the audio clock combo (0/1/2/3 = leg1/leg2/leg3/off; the
-    // selection is still read from the list index -- the edit text is the
-    // style match the field asked for, the VALUE is the picked entry)
+    // v9.6.1: the audio clock combo (list-only: 0/1/2/3 = leg1/leg2/leg3/off)
     if (GetDlgItem(w, IDC_ACLOCK)) {
         const LRESULT sel = SendMessageA(GetDlgItem(w, IDC_ACLOCK), CB_GETCURSEL, 0, 0);
         g_cfg.audioClock = (sel == 3 || sel == CB_ERR) ? -1 : (int)sel;
@@ -10808,11 +10761,7 @@ static void guiBuildPages(HWND w) {
     // master), leg2, leg3, or off. The row sits right below the timing
     // note, the page's left column.
     {
-        // v9.6.3: the same EDITABLE combo style as the leg1-4 device rows
-        // (field-directed: match the dropdown selector styles) -- the old
-        // CBS_DROPDOWNLIST rendered differently. The pick list stays the
-        // four fixed entries; CB_SETCURSEL selects one, exactly as before.
-        HWND h = mkCombo(w, IDC_ACLOCK, COLA_X + LBL_W + 6, 264, false);
+        HWND h = mkCombo(w, IDC_ACLOCK, COLA_X + LBL_W + 6, 264, true);
         SendMessageA(h, CB_ADDSTRING, 0, (LPARAM)"leg1 (mains)");
         SendMessageA(h, CB_ADDSTRING, 0, (LPARAM)"leg2 (center)");
         SendMessageA(h, CB_ADDSTRING, 0, (LPARAM)"leg3 (rears)");
@@ -12710,13 +12659,13 @@ static LRESULT CALLBACK guiWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 const std::string wav = tickWavPath(iniDir);
                 if (GetFileAttributesA(wav.c_str()) == INVALID_FILE_ATTRIBUTES) {
                     if (!tickWavWrite(wav)) {
-                        guiSetStatus(w, "tick test: cannot write twinspeak-tick-0db.wav");
+                        guiSetStatus(w, "tick test: cannot write twinspeak-tick.wav");
                         tlog("[twinspeak] tick test  : CANNOT write \"%s\" -- not opened\n",
                              wav.c_str());
                         return 0;
                     }
                     tlog("[twinspeak] tick test  : generated \"%s\" (48 kHz, 8ch, 16-bit PCM,\n"
-                         "                            120 bpm, 8 beats, FL/FR/FC/LFE, 0 dBFS peak 1.0) -- opening\n",
+                         "                            120 bpm, 8 beats, FL/FR/FC/LFE) -- opening\n",
                          wav.c_str());
                 } else {
                     tlog("[twinspeak] tick test  : \"%s\" already generated -- opening\n",
@@ -14703,23 +14652,7 @@ static int engineMain(const std::string& iniPath, bool fgForce,
         const long long st0 = (long long)g_leg[0].raw.seqTail.load(std::memory_order_relaxed);
         const long long st1 = (long long)g_leg[1].raw.seqTail.load(std::memory_order_relaxed);
         const bool driftOK = (st0 > 0 && st1 > 0);
-        // v9.6.3 THE DELAY-COMPENSATED DRIFT (field-directed: "I want the
-        // drift values to start accounting for the delayN_ms ini values"):
-        // the delay prefill is seq-less silence, so a leg with delay1_ms =
-        // 68 consumes its program 68 ms behind a 0 ms leg, and the RAW
-        // seqTail difference carries the KNOB as a constant:
-        //     st0 - st1 = delay2Frames - delay1Frames + trueDrift.
-        // The compensated value adds each leg's own prefill back out, so
-        // the column (and the warden baseline + err built on it) reads the
-        // TRUE clock-level difference: 0.0 = matched clocks whatever the
-        // delay knobs say, and a configured delay no longer masquerades as
-        // drift. The device path latencies still ride inside (they are
-        // real inter-leg timing, not a knob). Both legs must be live for
-        // driftOK (a disabled leg never pops -- its seqTail stays 0).
-        const double driftMs = driftOK
-            ? ((double)(st0 - st1)
-               + (double)g_leg[0].delayFrames - (double)g_leg[1].delayFrames) / 48.0
-            : 0.0;
+        const double driftMs = driftOK ? (double)(st0 - st1) / 48.0 : 0.0;
         char driftStr[16];
         if (driftOK) snprintf(driftStr, sizeof(driftStr), "%+5.1f", driftMs);
         else         snprintf(driftStr, sizeof(driftStr), "%6s", "----");
@@ -14993,12 +14926,11 @@ static int engineMain(const std::string& iniPath, bool fgForce,
                                  "                            the USB packetizer (device silicon) -- no host trigger exists.\n\n",
                                  driftBase, g_cfg.driftCorrectMs, kWardenStreakNeeded);
                         else
-                            tlog("\n[twinspeak] drift warden : baseline calibrated at %+.1f ms (clock-level offset --\n"
-                                 "                            the delay1_ms/delay2_ms knobs are compensated out since v9.6.3).\n"
-                                 "                            Corrections fire when the drift leaves it by >= %.0f ms for %u s;\n"
-                                 "                            the health line's 'err' column is that distance live. A flat drift\n"
-                                 "                            column with audible drift = the offset lives BELOW the USB\n"
-                                 "                            packetizer (device silicon).\n\n",
+                            tlog("\n[twinspeak] drift warden : baseline calibrated at %+.1f ms (inter-speaker offset,\n"
+                                 "                            your delay calibration included). Corrections fire when the drift\n"
+                                 "                            leaves it by >= %.0f ms for %u s; the health line's 'err' column is\n"
+                                 "                            that distance live. A flat drift column with audible drift = the\n"
+                                 "                            offset lives BELOW the USB packetizer (device silicon).\n\n",
                                  driftBase, g_cfg.driftCorrectMs, kWardenStreakNeeded);
                         driftRecal = false;
                     }
@@ -15029,10 +14961,9 @@ static int engineMain(const std::string& iniPath, bool fgForce,
             }
         }
         // v6.5.1: err -- the warden's own number: the live distance from the
-        // calibrated baseline (drift is delay-compensated since v9.6.3 --
-        // the knobs are accounted out; err is what the correction rule
-        // acts on). Computed AFTER the warden step so the calibration
-        // lands in the same second.
+        // calibrated baseline (drift is the RAW offset, the delay included;
+        // err is what the correction rule acts on). Computed AFTER the
+        // warden step so the calibration lands in the same second.
         char errStr[16];
         if (driftOK && driftBaseOK)
             snprintf(errStr, sizeof(errStr), "%+5.1f", driftMs - driftBase);
