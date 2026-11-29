@@ -64,6 +64,43 @@
 //    request on every leg) -- no busy wait anywhere in the engine.
 //
 //  CHANGELOG (condensed; full notes in CHANGELOG.txt):
+//    v9.6.5 THE DELAY-PREFILL COLLAPSE (field: "I still get no delayN_ms
+//            accountability -- that's the whole point of the knobs"). The
+//            v9.6.4 log proved the knobs parsed and the 64 ms prefill was
+//            pushed -- and the ring still ended the run at 0.6 ms, the
+//            devbuf meter measuring "path diff -0.1 ms" (NO delay at
+//            all) and the drift +64.9 being the KNOB PHANTOM (the metric's
+//            +delayFrames compensation with no delay left in the ring to
+//            back it). THE CHAIN, sim-proven (scripts/sim_drain.cpp):
+//            (1) THE START ALIGN skips the late leg's quiet head -- on a
+//            thin open-window backlog the skip spends the very PREFILL
+//            the pop floor exists to keep, dropping the ring UNDER its
+//            own delayFrames floor (the field: 40 fr skipped, ring 3052
+//            against a 3072 floor);
+//            (2) THE ENGAGED PUMP PATH's delay-floor guard only armed
+//            when avail >= delayFrames -- the SUB-FLOOR region was
+//            unguarded. The first engaged period ate ~take frames of the
+//            delay itself (the sim: 3052 -> 2663 in ONE period), and
+//            under the field's starved bursty VAC delivery (626 late
+//            switches, the capture watchdog firing) the ring never got
+//            the sustained surplus it needed -- it parked on the
+//            capture-burst equilibrium at ~one period (raw 0.0-7.1 ms,
+//            every reading a different phase of the sawtooth) for the
+//            whole run. THE FIX, three parts:
+//            (a) THE TOTAL FLOOR in the pump: usable = avail -
+//            delayFrames (0 at/under the floor) in the engaged path too
+//            -- a take above it pops NOTHING. The sub-floor region can
+//            no longer bleed, whatever opens it;
+//            (b) THE ALIGN'S FLOOR CAP: the skip is bounded by
+//            count - delayFrames - anchorFrames in addition to the quiet
+//            head -- the align can never CREATE a sub-floor ring; the
+//            residual stagger rides to the delay-neutral steer;
+//            (c) THE LEDGER REVERT: v9.6.4's prefillRemaining decrements
+//            (align + start trim) broke the v6.4 SELF-CANCELLATION that
+//            keeps seqTail == the true stream position -- every skip
+//            surfaced as a phantom drift offset (the +0.9 of the +64.9).
+//            prefillRemaining is seqTail credit ONLY; the pop floor reads
+//            ring depth. NO new ini key, NO UI row.
 //    v9.6.4 THE START-ALIGN REPAIR (field: "I still get the center device
 //            delay ... a rare case where leg1 doesn't even apply an offset
 //            at all ... delays very inconsistent even with delay1_ms high").
@@ -3695,7 +3732,7 @@
 // v7.9.0: ONE version constant. The startup banner used to carry a stale
 // hard-coded "v7.1.19" string no matter the real build -- every version-
 // bearing string now quotes this (banner, ini template header).
-#define TWS_VERSION "9.6.4"
+#define TWS_VERSION "9.6.5"
 #include <propsys.h>
 #include <propidl.h>
 #include <mmdeviceapi.h>
@@ -6243,7 +6280,24 @@ static void bufferSwitchFill(int idx, float* out, size_t frameCount) {
                 // mixed frame (the partial-pop semantics), the
                 // prefill survives the idle, and the first frame of
                 // the next burst lands exactly delayMs late.
-                if (avail >= L.delayFrames && (size_t)(avail - L.delayFrames) < take) break;
+                // v9.6.5 THE SUB-FLOOR HOLE: this guard only armed when
+                // avail >= delayFrames, so a ring that ever dipped
+                // UNDER its own floor (a start-align skip through the
+                // prefill -- it spends the very silence the floor
+                // exists to keep) fell into an UNGUARDED region: the
+                // engaged path kept popping `take` a period and bled
+                // the ring to ~0, then parked it there for the whole
+                // run -- the field's raw1 0.6 ms against a 64 ms knob,
+                // every boot, "delayN_ms not applied at all" whenever
+                // the clock mismatch kept the servo engaged (the
+                // bypass floor never ran). The floor is now TOTAL:
+                // usable = avail - delayFrames (0 at/under the floor),
+                // and a take that exceeds it pops NOTHING.
+                {
+                    const size_t uFloor = (avail > L.delayFrames)
+                                        ? (avail - L.delayFrames) : 0;
+                    if (uFloor < take) break;
+                }
                 n = take;
             } else {
                 // v9.5.1 POP FLOOR: the bypass never pops below the
@@ -7590,7 +7644,7 @@ static void futexPark(const long expect)
 {
     if (g_pWaitOnAddress && g_pWakeByAddressAll) {
         long e = expect;
-        g_pWaitOnAddress((volatile VOID*)&g_mixSeq, &e, sizeof(e), 2000);
+        g_pWaitOnAddress((volatile VOID*)&g_mixSeq, &e, sizeof(e), 250);
     } else {
         // the fallback: brief spin, then yield -- a wake-less machine still
         // serves every round within one 250 ms timeout window
@@ -14228,9 +14282,10 @@ static int engineMain(const std::string& iniPath, bool fgForce,
             if (want > 0) {
                 const size_t dropped =
                     SL.raw.discardOldest((size_t)want);
-                const size_t p = (dropped < SL.prefillRemaining)
-                               ? dropped : SL.prefillRemaining;
-                SL.prefillRemaining -= p;   // ledger-true: the prefill spent once, here
+                // v9.6.5: NO prefillRemaining spend here -- the v6.4
+                // SELF-CANCELLATION is the ledger's exactness (see the
+                // start align); v9.6.4's decrement was a double-spend
+                // that surfaced as a phantom drift offset.
                 tlog("[twinspeak] leg%d sync     : start trim: dropped %llu fr of pre-playback backlog -- the first buffer opens at the delay anchor\n",
                      li + 1, (unsigned long long)dropped);
             }
@@ -14353,29 +14408,51 @@ static int engineMain(const std::string& iniPath, bool fgForce,
                 // be eaten; the delay/offset differences stay configured.
                 Leg& T = g_leg[i];
                 bool clipped = false;
-                const long long headRoom = (long long)T.prefillRemaining
-                                         + (long long)T.raw.quietHead(
-                                               (size_t)gapFr + T.prefillRemaining);
-                if (gapFr > headRoom) { gapFr = headRoom; clipped = true; }
+                // v9.6.5: TWO bounds. (1) the QUIET HEAD -- the bit-zero
+                // run at the ring's own head (Ring::quietHead; the
+                // un-popped prefill IS that silence, so one scan covers
+                // both). (2) THE FLOOR -- the ring may never dip below
+                // delayFrames + anchorFrames, the very depth the pop
+                // floor and the servo hold: a skip through the prefill
+                // spends the silence the floor exists to keep, and
+                // (before v9.6.5's total floor in the pump) it dropped
+                // the ring into the sub-floor hole where an engaged
+                // servo bled the whole delay away. The v9.6.4 bound
+                // double-counted the prefill (prefillRemaining + a scan
+                // that already sees it) and had NO floor cap at all --
+                // the 40 fr skip on a 3072 fr prefill with a thin
+                // backlog was exactly the field's entry. The residual
+                // (a stagger that will not fit the quiet head above
+                // the floor) rides to the delay-neutral steer.
+                const long long headRoom = (long long)T.raw.quietHead(
+                    (size_t)gapFr + T.prefillRemaining);
+                const long long floorRoom = (long long)T.raw.count()
+                                          - (long long)T.delayFrames
+                                          - (long long)T.anchorFrames;
+                long long bound = headRoom;
+                if (floorRoom < bound) bound = floorRoom;
+                if (gapFr > bound) { gapFr = bound; clipped = true; }
                 if (gapFr > 0) {
-                    // v9.6.4: ledger-true bookkeeping -- the skipped frames
-                    // leave the ring through BOTH accounts (tail AND
-                    // seqTail inside discardOldest), and the ones that were
-                    // still PREFILL come off prefillRemaining too (the pop
-                    // floor's own counter: without this the prefill would
-                    // be spent twice -- once here, once by the floor).
-                    {
-                        const size_t p = ((size_t)gapFr < T.prefillRemaining)
-                                       ? (size_t)gapFr : T.prefillRemaining;
-                        T.prefillRemaining -= p;
-                    }
+                    // v9.6.5: the seqTail LEDGER KEEPS ITS v6.4
+                    // SELF-CANCELLATION: discardOldest advances seqTail
+                    // through the skipped prefill (which carries no
+                    // sequence), and prefillRemaining is deliberately
+                    // NOT spent here -- the pop path then skips that
+                    // much seqTail on real frames, and the two cancel
+                    // exactly (seqTail == the real stream position).
+                    // v9.6.4 "fixed" this into a double-spend and every
+                    // skip showed up as a phantom offset in the drift
+                    // meter (the field's +64.9 = the 64 ms knob phantom
+                    // + this 0.83 ms). prefillRemaining is seqTail
+                    // credit ONLY -- the pop floor reads ring depth.
                     T.raw.discardOldest((size_t)gapFr);
                     tlog("[twinspeak] start align  : leg%d began eating %lld us after leg%d -- skipped %lld fr\n"
-                         "                            (%.2f ms)%s of its quiet head so every leg opens its\n"
-                         "                            stream on the same instant (bit-exact, ledger-true)\n",
+                         "                            (%.2f ms)%s of its quiet head above the delay floor so\n"
+                         "                            every leg opens its stream on the same instant (bit-exact,\n"
+                         "                            ledger-true)\n",
                          i + 1, gapUs, ref + 1, gapFr,
                          (double)gapFr * 1000.0 / (double)kSampleRate,
-                         clipped ? " (clipped to the quiet head)" : "");
+                         clipped ? " (clipped to the quiet head above the floor)" : "");
                 } else {
                     tlog("[twinspeak] start align  : leg%d stagger %lld us vs leg%d, but its quiet head is\n"
                          "                            spent -- the stagger rides as configured (the sync\n"
