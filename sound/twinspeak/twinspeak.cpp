@@ -1906,35 +1906,49 @@ static constexpr int   kSideXInt  = 33;
 static constexpr float kSideXFrac = 0.28f;
 static constexpr float kSideXGain = 0.18f;
 static_assert(kSideXInt + 2 <= 64, "the side cross lines must hold both taps");
+static constexpr int   kRearRoomD1 = 221;
+static constexpr int   kRearRoomD2 = 350;
+static constexpr float kRearRoomG1 = 0.18f;
+static constexpr float kRearRoomG2 = 0.10f;
+static constexpr int   kSideRoomD1 = 149;
+static constexpr int   kSideRoomD2 = 250;
+static constexpr float kSideRoomG1 = 0.14f;
+static constexpr float kSideRoomG2 = 0.08f;
+static_assert(kRearRoomD2 + 2 <= 512 && kSideRoomD2 + 2 <= 512,
+              "the room lines must hold both taps");
+static constexpr double kRearShadowHz = 2400.0;
+static constexpr double kSideShadowHz = 3200.0;
+static constexpr double kAirLp1Hz     = 5500.0;
+static constexpr double kAirLp2Hz     = 4200.0;
 struct RearPlaceCoef {
     float rb0[5] = {1,1,1,1,1}, rb1[5] = {0,0,0,0,0}, rb2[5] = {0,0,0,0,0};
     float ra1[5] = {0,0,0,0,0}, ra2[5] = {0,0,0,0,0};
     float sb0[2] = {1,1}, sb1[2] = {0,0}, sb2[2] = {0,0}, sa1[2] = {0,0}, sa2[2] = {0,0};
+    float xh0 = 1.0f, xh1 = 0.0f, xh2 = 0.0f, xha1 = 0.0f, xha2 = 0.0f;
+    float xs0 = 1.0f, xs1 = 0.0f, xs2 = 0.0f, xsa1 = 0.0f, xsa2 = 0.0f;
+    float a10 = 1.0f, a11 = 0.0f, a12 = 0.0f, a1a1 = 0.0f, a1a2 = 0.0f;
+    float a20 = 1.0f, a21 = 0.0f, a22 = 0.0f, a2a1 = 0.0f, a2a2 = 0.0f;
 };
 static RearPlaceCoef g_rpc;
+struct RearArm {
+    float x[64]     = {};
+    float xo[64]    = {};
+    int   xidx      = 0;
+    float cz1[5]    = {}, cz2[5] = {};
+    float room[512] = {};
+    int   roomIdx   = 0;
+    float az1[2]    = {}, az2[2] = {};
+    float hz1       = 0.0f, hz2 = 0.0f;
+};
 struct RearPlace {
-    float xL[64] = {}, xR[64] = {};
-    float wL[64] = {}, wR[64] = {};
-    int   idx = 0;
-    int   widx = 0;
-    float rz1[2][5] = {}, rz2[2][5] = {};
-    float sz1[2][2] = {}, sz2[2][2] = {};
+    RearArm rearL, rearR, sideL, sideR;
 };
 static RearPlace g_rplaceFold;
 static RearPlace g_rplaceNative;
 static bool g_rplaceOn = false;
 static void rearPlaceFlushZ(RearPlace& rp)
 {
-    memset(rp.xL, 0, sizeof(rp.xL));
-    memset(rp.xR, 0, sizeof(rp.xR));
-    memset(rp.wL, 0, sizeof(rp.wL));
-    memset(rp.wR, 0, sizeof(rp.wR));
-    rp.idx = 0;
-    rp.widx = 0;
-    memset(rp.rz1, 0, sizeof(rp.rz1));
-    memset(rp.rz2, 0, sizeof(rp.rz2));
-    memset(rp.sz1, 0, sizeof(rp.sz1));
-    memset(rp.sz2, 0, sizeof(rp.sz2));
+    memset(&rp, 0, sizeof(rp));
 }
 static void rearPlaceFoldFlushZ() { rearPlaceFlushZ(g_rplaceFold); }
 static void rearPlaceNativeFlushZ() { rearPlaceFlushZ(g_rplaceNative); }
@@ -1986,57 +2000,112 @@ static void rearPlaceInit()
     g_rpc.sb0[1] = (float)(pB0 / pA0); g_rpc.sb1[1] = (float)(pB1 / pA0);
     g_rpc.sb2[1] = (float)(pB2 / pA0); g_rpc.sa1[1] = (float)(pA1 / pA0);
     g_rpc.sa2[1] = (float)(pA2 / pA0);
+    const double shw  = kTwoPi * kRearShadowHz / (double)kSampleRate;
+    const double shal = sin(shw) / (2.0 * 0.55);
+    const double shc  = cos(shw);
+    const double shA0 = 1.0 + shal;
+    g_rpc.xh0  = (float)(((1.0 - shc) / 2.0) / shA0);
+    g_rpc.xh1  = (float)((1.0 - shc) / shA0);
+    g_rpc.xh2  = (float)(((1.0 - shc) / 2.0) / shA0);
+    g_rpc.xha1 = (float)((-2.0 * shc) / shA0);
+    g_rpc.xha2 = (float)((1.0 - shal) / shA0);
+    const double ssw  = kTwoPi * kSideShadowHz / (double)kSampleRate;
+    const double ssal = sin(ssw) / (2.0 * 0.55);
+    const double ssc  = cos(ssw);
+    const double ssA0 = 1.0 + ssal;
+    g_rpc.xs0  = (float)(((1.0 - ssc) / 2.0) / ssA0);
+    g_rpc.xs1  = (float)((1.0 - ssc) / ssA0);
+    g_rpc.xs2  = (float)(((1.0 - ssc) / 2.0) / ssA0);
+    g_rpc.xsa1 = (float)((-2.0 * ssc) / ssA0);
+    g_rpc.xsa2 = (float)((1.0 - ssal) / ssA0);
+    const double a1w  = kTwoPi * kAirLp1Hz / (double)kSampleRate;
+    const double a1al = sin(a1w) / (2.0 * 0.707);
+    const double a1c  = cos(a1w);
+    const double a1A0 = 1.0 + a1al;
+    g_rpc.a10  = (float)(((1.0 - a1c) / 2.0) / a1A0);
+    g_rpc.a11  = (float)((1.0 - a1c) / a1A0);
+    g_rpc.a12  = (float)(((1.0 - a1c) / 2.0) / a1A0);
+    g_rpc.a1a1 = (float)((-2.0 * a1c) / a1A0);
+    g_rpc.a1a2 = (float)((1.0 - a1al) / a1A0);
+    const double a2w  = kTwoPi * kAirLp2Hz / (double)kSampleRate;
+    const double a2al = sin(a2w) / (2.0 * 0.707);
+    const double a2c  = cos(a2w);
+    const double a2A0 = 1.0 + a2al;
+    g_rpc.a20  = (float)(((1.0 - a2c) / 2.0) / a2A0);
+    g_rpc.a21  = (float)((1.0 - a2c) / a2A0);
+    g_rpc.a22  = (float)(((1.0 - a2c) / 2.0) / a2A0);
+    g_rpc.a2a1 = (float)((-2.0 * a2c) / a2A0);
+    g_rpc.a2a2 = (float)((1.0 - a2al) / a2A0);
     rearPlaceFlushZ(g_rplaceFold);
     rearPlaceFlushZ(g_rplaceNative);
 }
-static inline float rearPlaceChain(const float x, float* z1, float* z2)
+static inline float rearArmChain(const float x, const float* cb0, const float* cb1, const float* cb2,
+                                 const float* ca1, const float* ca2, float* z1, float* z2, const int len)
 {
     float y = x;
-    for (int s = 0; s < 5; ++s) {
-        const float t = g_rpc.rb0[s] * y + z1[s];
-        z1[s] = g_rpc.rb1[s] * y - g_rpc.ra1[s] * t + z2[s];
-        z2[s] = g_rpc.rb2[s] * y - g_rpc.ra2[s] * t;
+    for (int s = 0; s < len; ++s) {
+        const float t = cb0[s] * y + z1[s];
+        z1[s] = cb1[s] * y - ca1[s] * t + z2[s];
+        z2[s] = cb2[s] * y - ca2[s] * t;
         y = t;
     }
     return y;
 }
-static inline float rearPlaceSide(const float x, float* z1, float* z2)
+static inline void rearArmRun(const float* myIn, const float* otherIn, float* y, const size_t n,
+                              RearArm& a, const bool rear)
 {
-    const float lp = g_rpc.sb0[0] * x + z1[0];
-    z1[0] = g_rpc.sb1[0] * x - g_rpc.sa1[0] * lp + z2[0];
-    z2[0] = g_rpc.sb2[0] * x - g_rpc.sa2[0] * lp;
-    const float y = g_rpc.sb0[1] * lp + z1[1];
-    z1[1] = g_rpc.sb1[1] * lp - g_rpc.sa1[1] * y + z2[1];
-    z2[1] = g_rpc.sb2[1] * lp - g_rpc.sa2[1] * y;
-    return y;
+    const int   dInt  = rear ? kRearXInt   : kSideXInt;
+    const float dFrac = rear ? kRearXFrac  : kSideXFrac;
+    const float xGain = rear ? kRearXGain  : kSideXGain;
+    const int   r1    = rear ? kRearRoomD1 : kSideRoomD1;
+    const int   r2    = rear ? kRearRoomD2 : kSideRoomD2;
+    const float g1    = rear ? kRearRoomG1 : kSideRoomG1;
+    const float g2    = rear ? kRearRoomG2 : kSideRoomG2;
+    const int   clen  = rear ? 5 : 2;
+    const float* cb0  = rear ? g_rpc.rb0 : g_rpc.sb0;
+    const float* cb1  = rear ? g_rpc.rb1 : g_rpc.sb1;
+    const float* cb2  = rear ? g_rpc.rb2 : g_rpc.sb2;
+    const float* ca1  = rear ? g_rpc.ra1 : g_rpc.sa1;
+    const float* ca2  = rear ? g_rpc.ra2 : g_rpc.sa2;
+    const float  h0   = rear ? g_rpc.xh0 : g_rpc.xs0;
+    const float  h1   = rear ? g_rpc.xh1 : g_rpc.xs1;
+    const float  h2   = rear ? g_rpc.xh2 : g_rpc.xs2;
+    const float  ha1  = rear ? g_rpc.xha1 : g_rpc.xsa1;
+    const float  ha2  = rear ? g_rpc.xha2 : g_rpc.xsa2;
+    for (size_t i = 0; i < n; ++i) {
+        const int xi = a.xidx;
+        const int q0 = (xi + 64 - dInt) & 63;
+        const int q1 = (xi + 64 - dInt - 1) & 63;
+        const float xd = (1.0f - dFrac) * a.xo[q0] + dFrac * a.xo[q1];
+        a.x[xi]  = myIn[i];
+        a.xo[xi] = otherIn[i];
+        a.xidx   = (xi + 1) & 63;
+        const int ri = a.roomIdx;
+        const float t1 = a.room[(ri + 512 - r1) & 511];
+        const float t2 = a.room[(ri + 512 - r2) & 511];
+        const float e  = rearArmChain(myIn[i], cb0, cb1, cb2, ca1, ca2, a.cz1, a.cz2, clen);
+        a.room[ri] = e;
+        a.roomIdx  = (ri + 1) & 511;
+        const float l1 = g_rpc.a10 * t1 + a.az1[0];
+        a.az1[0] = g_rpc.a11 * t1 - g_rpc.a1a1 * l1 + a.az2[0];
+        a.az2[0] = g_rpc.a12 * t1 - g_rpc.a1a2 * l1;
+        const float l2 = g_rpc.a20 * t2 + a.az1[1];
+        a.az1[1] = g_rpc.a21 * t2 - g_rpc.a2a1 * l2 + a.az2[1];
+        a.az2[1] = g_rpc.a22 * t2 - g_rpc.a2a2 * l2;
+        const float xc = h0 * xd + a.hz1;
+        a.hz1 = h1 * xd - ha1 * xc + a.hz2;
+        a.hz2 = h2 * xd - ha2 * xc;
+        y[i] = e + g1 * l1 + g2 * l2 + xGain * xc;
+    }
 }
-static inline void rearPlacePair(RearPlace& rp, float& yl, float& yr, const float rl, const float rr,
-                                 float& sl, float& sr, const float s5, const float s6)
+static void rearArmPair(RearPlace& st, float* outRL, float* outRR, float* outSL, float* outSR,
+                        const float* inRL, const float* inRR, const float* inS5, const float* inS6,
+                        const size_t n)
 {
-    {
-        const int i  = rp.idx;
-        const int p0 = (i + 64 - kRearXInt) & 63;
-        const int p1 = (i + 64 - kRearXInt - 1) & 63;
-        const float xLd = (1.0f - kRearXFrac) * rp.xL[p0] + kRearXFrac * rp.xL[p1];
-        const float xRd = (1.0f - kRearXFrac) * rp.xR[p0] + kRearXFrac * rp.xR[p1];
-        rp.xL[i] = rl;
-        rp.xR[i] = rr;
-        rp.idx = (i + 1) & 63;
-        yl = rearPlaceChain(rl, rp.rz1[0], rp.rz2[0]) + kRearXGain * xRd;
-        yr = rearPlaceChain(rr, rp.rz1[1], rp.rz2[1]) + kRearXGain * xLd;
-    }
-    {
-        const int i  = rp.widx;
-        const int p0 = (i + 64 - kSideXInt) & 63;
-        const int p1 = (i + 64 - kSideXInt - 1) & 63;
-        const float wLd = (1.0f - kSideXFrac) * rp.wL[p0] + kSideXFrac * rp.wL[p1];
-        const float wRd = (1.0f - kSideXFrac) * rp.wR[p0] + kSideXFrac * rp.wR[p1];
-        rp.wL[i] = s5;
-        rp.wR[i] = s6;
-        rp.widx = (i + 1) & 63;
-        sl = rearPlaceSide(s5, rp.sz1[0], rp.sz2[0]) + kSideXGain * wRd;
-        sr = rearPlaceSide(s6, rp.sz1[1], rp.sz2[1]) + kSideXGain * wLd;
-    }
+    rearArmRun(inRL, inRR, outRL, n, st.rearL, true);
+    rearArmRun(inRR, inRL, outRR, n, st.rearR, true);
+    rearArmRun(inS5, inS6, outSL, n, st.sideL, false);
+    rearArmRun(inS6, inS5, outSR, n, st.sideR, false);
 }
 static constexpr float  kCvcXtcMs   = 0.26f;
 static constexpr int    kCvcXtcInt  = 12;
@@ -2053,6 +2122,11 @@ static constexpr double kCvcMaskLo = 0.25;
 static constexpr double kCvcMaskHi = 0.65;
 static constexpr int    kCvcEstLags[4] = { 12, 13, 24, 25 };
 static constexpr size_t kCvcMinFrames = 4096;
+static constexpr int   kCvcRoomD1 = 182;
+static constexpr int   kCvcRoomD2 = 360;
+static constexpr float kCvcRoomG1 = 0.15f;
+static constexpr float kCvcRoomG2 = 0.09f;
+static_assert(kCvcRoomD2 + 2 <= 512, "the center room line must hold both taps");
 struct CenterVirtual {
     float hpB0 = 1.0f, hpB1 = 0.0f, hpB2 = 0.0f, hpA1 = 0.0f, hpA2 = 0.0f;
     float hpZ1 = 0.0f, hpZ2 = 0.0f;
@@ -2064,6 +2138,9 @@ struct CenterVirtual {
     float brng[32] = {};
     float xrng[16] = {};
     int   bidx = 0, xidx2 = 0;
+    float rline[512] = {};
+    int   ridx = 0;
+    float rz1[2] = {}, rz2[2] = {};
 };
 static CenterVirtual g_cvc;
 static void centerVirtualFlushZ()
@@ -2077,6 +2154,10 @@ static void centerVirtualFlushZ()
     memset(g_cvc.xrng, 0, sizeof(g_cvc.xrng));
     g_cvc.bidx = 0;
     g_cvc.xidx2 = 0;
+    memset(g_cvc.rline, 0, sizeof(g_cvc.rline));
+    g_cvc.ridx = 0;
+    g_cvc.rz1[0] = 0.0f; g_cvc.rz1[1] = 0.0f;
+    g_cvc.rz2[0] = 0.0f; g_cvc.rz2[1] = 0.0f;
 }
 static float              g_cvcMask = 1.0f;
 static std::atomic<float> g_cvcMaskTarget{1.0f};
@@ -2301,7 +2382,19 @@ static inline float cvRun(const float x, CenterVirtual& cv, float& mask)
     cv.brng[cv.bidx] = zB;
     if (++cv.bidx >= 32) cv.bidx = 0;
     mask += kCvcMaskSm * (g_cvcMaskTarget.load(std::memory_order_relaxed) - mask);
-    return mask * zA + (1.0f - mask) * zB;
+    const float vc = mask * zA + (1.0f - mask) * zB;
+    const int   ri  = cv.ridx;
+    const float t1  = cv.rline[(ri + 512 - kCvcRoomD1) & 511];
+    const float t2  = cv.rline[(ri + 512 - kCvcRoomD2) & 511];
+    cv.rline[ri] = vc;
+    cv.ridx = (ri + 1) & 511;
+    const float l1 = g_rpc.a10 * t1 + cv.rz1[0];
+    cv.rz1[0] = g_rpc.a11 * t1 - g_rpc.a1a1 * l1 + cv.rz2[0];
+    cv.rz2[0] = g_rpc.a12 * t1 - g_rpc.a1a2 * l1;
+    const float l2 = g_rpc.a20 * t2 + cv.rz1[1];
+    cv.rz1[1] = g_rpc.a21 * t2 - g_rpc.a2a1 * l2 + cv.rz2[1];
+    cv.rz2[1] = g_rpc.a22 * t2 - g_rpc.a2a2 * l2;
+    return vc + kCvcRoomG1 * l1 + kCvcRoomG2 * l2;
 }
 static inline float centerVirtualRun(const float x)
 {
@@ -2329,6 +2422,9 @@ struct MixJob {
     int   rdIdx = 0;
     CenterVirtual cvc;
     float mask = 1.0f;
+    bool  rplaceOn = false;
+    float gRL = 0.0f, gRR = 0.0f, gSL = 0.0f, gSR = 0.0f;
+    RearPlace rp;
 };
 static MixJob         g_mixJob;
 static std::atomic<long> g_mixSeq{0};
@@ -2338,7 +2434,9 @@ struct alignas(64) MixLaneOut {
     float rdBufL[2][256] = {}, rdBufR[2][256] = {};
     int   rdIdx = 0;
     CenterVirtual cvc;
+    float term2[kScratchFrames] = {};
     float mask = 1.0f;
+    RearPlace rp;
     std::atomic<long> landed{0};
 };
 static MixLaneOut  g_mixW[kMixLanes];
@@ -2361,6 +2459,7 @@ static void mixCrewLane(const MixJob& j, const int lane, MixLaneOut& out)
     out.rdIdx = j.rdIdx;
     out.cvc   = j.cvc;
     out.mask  = j.mask;
+    out.rp    = j.rp;
     const size_t n = j.n;
     const float* sc = j.sc;
     if (lane == 0) {
@@ -2373,18 +2472,36 @@ static void mixCrewLane(const MixJob& j, const int lane, MixLaneOut& out)
             out.mask = m;
         }
     } else if (lane == 1) {
-        if (j.sbOn && j.slLive) {
-            float z1 = out.sbZ1L, z2 = out.sbZ2L;
-            for (size_t i = 0; i < n; ++i)
-                out.term[i] = sbPeak(sc[i * kInCh + 4], z1, z2);
-            out.sbZ1L = z1; out.sbZ2L = z2;
-        }
-    } else if (lane == 2) {
-        if (j.sbOn && j.srLive) {
+        for (size_t i = 0; i < n; ++i)
+            out.term[i] = (j.sbOn && j.slLive) ? sbPeak(sc[i * kInCh + 4], out.sbZ1L, out.sbZ2L)
+                                               : sc[i * kInCh + 4];
+        if (j.rplaceOn) {
+            float inL[kScratchFrames], inR[kScratchFrames];
             float z1 = out.sbZ1R, z2 = out.sbZ2R;
             for (size_t i = 0; i < n; ++i)
-                out.term[i] = sbPeak(sc[i * kInCh + 5], z1, z2);
-            out.sbZ1R = z1; out.sbZ2R = z2;
+                inR[i] = (j.sbOn && j.srLive) ? sbPeak(sc[i * kInCh + 5], z1, z2)
+                                              : sc[i * kInCh + 5];
+            for (size_t i = 0; i < n; ++i) {
+                inL[i] = j.gSL * out.term[i];
+                inR[i] = j.gSR * inR[i];
+            }
+            rearArmRun(inL, inR, out.term2, n, out.rp.sideL, false);
+        }
+    } else if (lane == 2) {
+        for (size_t i = 0; i < n; ++i)
+            out.term[i] = (j.sbOn && j.srLive) ? sbPeak(sc[i * kInCh + 5], out.sbZ1R, out.sbZ2R)
+                                               : sc[i * kInCh + 5];
+        if (j.rplaceOn) {
+            float inL[kScratchFrames], inR[kScratchFrames];
+            float z1 = out.sbZ1L, z2 = out.sbZ2L;
+            for (size_t i = 0; i < n; ++i)
+                inL[i] = (j.sbOn && j.slLive) ? sbPeak(sc[i * kInCh + 4], z1, z2)
+                                              : sc[i * kInCh + 4];
+            for (size_t i = 0; i < n; ++i) {
+                inL[i] = j.gSL * inL[i];
+                inR[i] = j.gSR * out.term[i];
+            }
+            rearArmRun(inR, inL, out.term2, n, out.rp.sideR, false);
         }
     } else if (lane == 3) {
         RearAllpass ap;
@@ -2400,6 +2517,20 @@ static void mixCrewLane(const MixJob& j, const int lane, MixLaneOut& out)
         }
         memcpy(out.rdBufL, ap.buf, sizeof(out.rdBufL));
         out.rdIdx = (ap.idx[1] << 7) | ap.idx[0];
+        if (j.rplaceOn) {
+            RearAllpass apR;
+            memcpy(apR.buf, j.rdBufR, sizeof(apR.buf));
+            apR.idx[0] = j.rdIdx & 127;
+            apR.idx[1] = j.rdIdx >> 7;
+            float inL[kScratchFrames], inR[kScratchFrames];
+            for (size_t i = 0; i < n; ++i) {
+                const float d = rearDecRun(sc[i * kInCh + 7], apR, j.decAdv);
+                inR[i] = j.rrLive ? j.gRR * d : 0.0f;
+            }
+            for (size_t i = 0; i < n; ++i)
+                inL[i] = j.gRL * out.term[i];
+            rearArmRun(inL, inR, out.term2, n, out.rp.rearL, true);
+        }
     } else {
         RearAllpass ap;
         memcpy(ap.buf, j.rdBufR, sizeof(ap.buf));
@@ -2414,6 +2545,20 @@ static void mixCrewLane(const MixJob& j, const int lane, MixLaneOut& out)
         }
         memcpy(out.rdBufR, ap.buf, sizeof(out.rdBufR));
         out.rdIdx = (ap.idx[1] << 7) | ap.idx[0];
+        if (j.rplaceOn) {
+            RearAllpass apL;
+            memcpy(apL.buf, j.rdBufL, sizeof(apL.buf));
+            apL.idx[0] = j.rdIdx & 127;
+            apL.idx[1] = j.rdIdx >> 7;
+            float inL[kScratchFrames], inR[kScratchFrames];
+            for (size_t i = 0; i < n; ++i) {
+                const float d = rearDecRun(sc[i * kInCh + 6], apL, j.decAdv);
+                inL[i] = j.rlLive ? j.gRL * d : 0.0f;
+            }
+            for (size_t i = 0; i < n; ++i)
+                inR[i] = j.gRR * out.term[i];
+            rearArmRun(inR, inL, out.term2, n, out.rp.rearR, true);
+        }
     }
 }
 static BOOL (WINAPI *g_pWaitOnAddress)(volatile VOID*, PVOID, SIZE_T, DWORD) = nullptr;
@@ -2524,6 +2669,14 @@ static void mixCrewShutdown()
         tlog("[twinspeak] mix          : the crew idles (%llu rounds, %llu lane adopts, %llu assists, %llu skips)\n",
              g_mixCrewRounds, g_mixCrewAdopted, g_mixCrewAssists, g_mixCrewSkips);
 }
+static thread_local float g_rpNinRL[kScratchFrames];
+static thread_local float g_rpNinRR[kScratchFrames];
+static thread_local float g_rpNinS5[kScratchFrames];
+static thread_local float g_rpNinS6[kScratchFrames];
+static thread_local float g_rpNoutRL[kScratchFrames];
+static thread_local float g_rpNoutRR[kScratchFrames];
+static thread_local float g_rpNoutSL[kScratchFrames];
+static thread_local float g_rpNoutSR[kScratchFrames];
 static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
                         const float gRL, const float gRR, const float gSL, const float gSR,
                         const float gC, bool cLive, bool slLive, bool srLive,
@@ -2543,6 +2696,9 @@ static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
     j.rdIdx = (g_rdecL.idx[1] << 7) | g_rdecL.idx[0];
     j.cvc = g_cvc;
     j.mask = g_cvcMask;
+    j.rplaceOn = g_rplaceOn;
+    j.gRL = gRL;  j.gRR = gRR;  j.gSL = gSL;  j.gSR = gSR;
+    j.rp = g_rplaceFold;
     bool crew = g_cfg.parallelMix &&
                 g_mixCrewLive.load(std::memory_order_acquire) == kMixLanes &&
                 n >= kMixCrewMinFrames &&
@@ -2608,15 +2764,9 @@ static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
             const float cf  = cLive ? gC * Lc->term[i] : 0.0f;
             const float s5  = (g_sbeq.on && slLive) ? L5->term[i] : f[4];
             const float s6  = (g_sbeq.on && srLive) ? L6->term[i] : f[5];
-            if (g_rplaceOn) {
-                const float inRL = gRL * L6r->term[i];
-                const float inRR = gRR * L7r->term[i];
-                const float inS5 = gSL * s5;
-                const float inS6 = gSR * s6;
-                float rl = inRL, rr = inRR, sl = inS5, sr = inS6;
-                rearPlacePair(g_rplaceFold, rl, rr, inRL, inRR, sl, sr, inS5, inS6);
-                o[0] = gL * f[0] + lfe + cf + rl + sl;
-                o[1] = gR * f[1] + lfe + cf + rr + sr;
+            if (j.rplaceOn) {
+                o[0] = gL * f[0] + lfe + cf + L6r->term2[i] + L5->term2[i];
+                o[1] = gR * f[1] + lfe + cf + L7r->term2[i] + L6->term2[i];
             } else {
                 o[0] = gL * f[0] + lfe + cf + gRL * L6r->term[i] + gSL * s5 - 0.5f * gSR * s6;
                 o[1] = gR * f[1] + lfe + cf + gRR * L7r->term[i] + gSR * s6 - 0.5f * gSL * s5;
@@ -2629,15 +2779,9 @@ static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
             const float lfe = gLfe * lfePsyRun(0, f[3]);
             const float s5  = (g_sbeq.on && slLive) ? L5->term[i] : f[4];
             const float s6  = (g_sbeq.on && srLive) ? L6->term[i] : f[5];
-            if (g_rplaceOn) {
-                const float inRL = gRL * L6r->term[i];
-                const float inRR = gRR * L7r->term[i];
-                const float inS5 = gSL * s5;
-                const float inS6 = gSR * s6;
-                float rl = inRL, rr = inRR, sl = inS5, sr = inS6;
-                rearPlacePair(g_rplaceFold, rl, rr, inRL, inRR, sl, sr, inS5, inS6);
-                o[0] = gL * f[0] + lfe + rl + sl;
-                o[1] = gR * f[1] + lfe + rr + sr;
+            if (j.rplaceOn) {
+                o[0] = gL * f[0] + lfe + L6r->term2[i] + L5->term2[i];
+                o[1] = gR * f[1] + lfe + L7r->term2[i] + L6->term2[i];
             } else {
                 o[0] = gL * f[0] + lfe + gRL * L6r->term[i] + gSL * s5 - 0.5f * gSR * s6;
                 o[1] = gR * f[1] + lfe + gRR * L7r->term[i] + gSR * s6 - 0.5f * gSL * s5;
@@ -2654,6 +2798,12 @@ static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
     g_rdecR.idx[1] = L7r->rdIdx >> 7;
     g_cvc = Lc->cvc;
     g_cvcMask = Lc->mask;
+    if (j.rplaceOn) {
+        g_rplaceFold.sideL = L5->rp.sideL;
+        g_rplaceFold.sideR = L6->rp.sideR;
+        g_rplaceFold.rearL = L6r->rp.rearL;
+        g_rplaceFold.rearR = L7r->rp.rearR;
+    }
 }
 static void mixBlock(int idx, const float* sc, float* chunk, size_t n) {
     if (idx == 0) {
@@ -2733,14 +2883,17 @@ static void mixBlock(int idx, const float* sc, float* chunk, size_t n) {
         if (g_rplaceOn) {
             for (size_t i = 0; i < n; ++i) {
                 const float* f = sc + i * kInCh;
-                const float rawRL = gRL * f[kRearLCh];
-                const float rawRR = gRR * f[kRearRCh];
-                const float rawS5 = kSurroundSplit * gRL * f[kSideLCh];
-                const float rawS6 = kSurroundSplit * gRR * f[kSideRCh];
-                float rl = rawRL, rr = rawRR, sl = rawS5, sr = rawS6;
-                rearPlacePair(g_rplaceNative, rl, rr, rawRL, rawRR, sl, sr, rawS5, rawS6);
-                chunk[i * 2 + 0] = rl + sl;
-                chunk[i * 2 + 1] = rr + sr;
+                g_rpNinRL[i] = gRL * f[kRearLCh];
+                g_rpNinRR[i] = gRR * f[kRearRCh];
+                g_rpNinS5[i] = kSurroundSplit * gRL * f[kSideLCh];
+                g_rpNinS6[i] = kSurroundSplit * gRR * f[kSideRCh];
+            }
+            rearArmPair(g_rplaceNative, g_rpNoutRL, g_rpNoutRR, g_rpNoutSL, g_rpNoutSR,
+                        g_rpNinRL, g_rpNinRR, g_rpNinS5, g_rpNinS6, n);
+            for (size_t i = 0; i < n; ++i) {
+                const float* f = sc + i * kInCh;
+                chunk[i * 2 + 0] = g_rpNoutRL[i] + g_rpNoutSL[i];
+                chunk[i * 2 + 1] = g_rpNoutRR[i] + g_rpNoutSR[i];
                 if (gLfe4 != 0.0f) {
                     const float lfe = gLfe4 * lfePsyRun(2, f[3]);
                     chunk[i * 2 + 0] += lfe;
@@ -2849,7 +3002,7 @@ static void writeTemplate(const char* path) {
     FILE* f = fopen(path, "w");
     if (!f) return;
     fprintf(f,
-        "; twinspeak v9.0.1 config -- BIT-EXACT ASIO-strict engine: out1 = L/R + LFE fold,\n"
+        "; twinspeak v9.10.0 config -- BIT-EXACT ASIO-strict engine: out1 = L/R + LFE fold,\n"
         "; out2 = center ONLY, out3 = the rear pair ON ONE DEVICE + the v8.4.6 side\n"
         "; folds (ch5 onto the left output, ch6 onto the right; optional; an EMPTY\n"
         "; device keeps the rears silent), no resampler anywhere.\n"
@@ -2892,10 +3045,33 @@ static void writeTemplate(const char* path) {
         "; fold (empty leg3) the placement chain replaces the old inverted\n"
         "; half-gain cross; on a real leg3 the native speakers get the\n"
         "; same treatment. No key, no UI -- always on.\n"
+        "; v9.9.0 ROOM & AIR: three more layers on the same behind-the-head chain,\n"
+        "; all hardwired with the placement (no key, no UI). (1) DIFFUSE ROOM:\n"
+        "; each placed speaker feeds a 2-tap early-reflection tail (rears\n"
+        "; 4.6/7.3 ms at 0.18/0.10, sides 3.1/5.2 ms at 0.14/0.08) through two\n"
+        "; all-pass sections (LP 5.5 kHz then LP 4.2 kHz per tap), so the rear\n"
+        "; image gains room density without losing its place. (2) AIR ABSORPTION:\n"
+        "; the rears' 2400 Hz shadow and the sides' 3200 Hz shadow now ride on\n"
+        "; the CROSS-ARRIVAL leg only, not the direct leg -- the other side's\n"
+        "; signal reaches you more filtered than your own, exactly as a source\n"
+        "; behind you does through the room's air. (3) TWO-THREAD SPLIT: the\n"
+        "; placement+room chain now runs split across two mix-crew workers\n"
+        "; (worker0 = rearL+sideL, worker1 = rearR+sideR) -- lane 3 owns your\n"
+        "; side's rears, lane 4 the far side's, with the per-side state riding\n"
+        "; the job snapshot so sequential and parallel paths stay bit-identical.\n"
         "; v9.1.1: an EMPTY center device folds ch3 onto the mains through a\n"
         "; virtual 0-degree center -- crosstalk cancellation + an HRTF\n"
         "; convolution (the phantom's acoustic comb is pre-notched and the\n"
         "; image externalizes).\n"
+        "; v9.10.0 TRUE CENTER: output_device2 naming the SAME device as\n"
+        "; output_device1 also folds (one endpoint, no second stream),\n"
+        "; and the fold gained a median-plane early-reflection tail --\n"
+        "; a floor bounce at 3.8 ms x 0.15 and a lateral/ceiling composite\n"
+        "; at 7.5 ms x 0.09, each through an air-absorption low-pass, the\n"
+        "; same room-and-air physics v9.9.0 gave the rears but sized for a\n"
+        "; 0-degree source; the reflection pair is IDENTICAL on FL and FR,\n"
+        "; so the image stays put while gaining the room density a real\n"
+        "; center speaker would give you.\n"
         "\n"
         "; ALIGNMENT DELAY (v6.1): delay1_ms / delay2_ms push ONE leg's output\n"
         "; later by whole milliseconds -- a BIT-EXACT ring delay: the leg's ring\n"
@@ -2937,8 +3113,10 @@ static void writeTemplate(const char* path) {
         "; measured), so it can never double onto FL/FR; genuine 5.1 center\n"
         "; always plays. A\n"
         "; NON-empty output_device2 that matches no device is still a hard\n"
-        "; error. The center EQ is out2-only: with the fold active it does\n"
-        "; not apply (the fold is a plain gain_center sum).\n"
+        "; error; v9.10.0: an output_device2 that names leg1's own device\n"
+        "; folds the same way (one endpoint, no second stream). The center\n"
+        "; EQ is out2-only: with the fold active it does not apply (the\n"
+        "; fold runs the virtual center chain, v9.1.1+).\n"
         "\n"
         "; v8.4.0 THE REAR LEGS + v8.4.6 THE SIDE FOLD; v8.4.11 THE ONE REAR\n"
         "; LEG: ONE stereo device carries the cable's rear pair -- ch7 (RL)\n"
@@ -2998,7 +3176,7 @@ static void writeTemplate(const char* path) {
         ";                    keeps the decorrelated rears spatial but behind\n"
         ";                    you, not pulling forward; gain_center scales\n"
         ";                    ch3 -- out2's mix, and the leg1 fold when\n"
-        ";                    output_device2 is EMPTY)\n"
+        ";                    output_device2 is EMPTY or IS the leg1 device)\n"
         "gain_l = 1.0\n"
         "gain_r = 1.0\n"
         "gain_rl = 0.81\n"
@@ -6494,7 +6672,7 @@ static int engineMain(const std::string& iniPath, bool fgForce,
     }
     if (g_cfg.inputDevice.empty() || g_cfg.outputDevice1.empty()) {
         tlog( "[twinspeak] config must set input_device and output_device1\n"
-              "            (output_device2/3/4 may stay EMPTY: an empty leg2 folds center onto FL/FR)\n");
+              "            (output_device2/3/4 may stay EMPTY or name leg1\'s device: leg2 folds center onto FL/FR)\n");
         return 1;
     }
     {
@@ -6589,7 +6767,15 @@ static int engineMain(const std::string& iniPath, bool fgForce,
                 g_cfg.outputDevice2.c_str());
         return 1;
     }
-    if (g_leg[1].disabled)
+    if (!g_leg[1].disabled &&
+        memcmp(&id2, &id1, sizeof(ma_device_id)) == 0) {
+        g_leg[1].disabled = true;
+        g_centerFold      = true;
+        tlog("[twinspeak] leg2 (center)  : output_device2 IS leg1's device (\"%s\") -- the center folds onto\n"
+             "                            the mains at gain_center through the TRUE CENTER chain (v9.10.0);\n"
+             "                            one endpoint takes no second stream\n", n2.c_str());
+    }
+    if (g_cfg.outputDevice2.empty())
         tlog("[twinspeak] leg2 (center)  : output_device2 is EMPTY -- no center device, no error;\n"
              "                            the center FOLDS onto leg1's FL/FR at gain_center\n"
              "                            (upmix-guarded: a stereo source's phantom FC is zeroed immediately)\n");
@@ -7137,7 +7323,8 @@ static int engineMain(const std::string& iniPath, bool fgForce,
                  "                            behind-the-head chain before summing onto FL/FR (the pinna/shoulder EQ\n"
                  "                            with the 2-4 kHz dip and the -4 dB HF shelf, each side also carrying the\n"
                  "                            other's signal at 0.85 ms/0.32 -- the cross-arrival cue of a source behind\n"
-                 "                            you), replacing the old inverted half-gain cross with a physical cue;\n"
+                 "                            you), plus a diffuse-room early-reflection tail and air absorption\n"
+"                            (LP 5.5/4.2 kHz) -- the fold now places the rears IN the room;\n"
                  "                            gain_rl/gain_rr and gain_sl/gain_sr still scale their own lanes\n");
     }
     tlog("[twinspeak] leg2 (center)  : \"%s\" | %s | period %u fr x%u (the constant request)\n",
@@ -7166,14 +7353,18 @@ static int engineMain(const std::string& iniPath, bool fgForce,
              "                            and each speaker also carries the OTHER side's signal delayed 0.85 ms at\n"
              "                            0.32 (the cross-arrival of a +-135-degree source); the sides get their own\n"
              "                            wider shadow (LP 5.2 kHz, 800 Hz presence, cross 0.69 ms at 0.18) -- the\n"
-             "                            rears stop sounding like headphones behind you and take a place in the room\n");
+             "                            rears stop sounding like headphones behind you and take a place in the room\n"
+"                            (v9.9.0 adds the diffuse-room tail and air LP to both paths)\n");
     if (g_centerFold) {
-        tlog("[twinspeak] route out2     : EMPTY -- no center device; ch3 (center) FOLDS onto out1's FL/FR at\n"
+        tlog("[twinspeak] route out2     : CLOSED -- no separate center device; ch3 (center) FOLDS onto out1's FL/FR at\n"
              "                            gain_center %.2f, the LFE fold's pattern (the output is stereo L+R).\n",
              g_cfg.gainCenter);
-        tlog("[twinspeak] route out2     : center EQ idle -- it is out2-only and out2 is EMPTY; the fold is the\n"
+        tlog("[twinspeak] route out2     : center EQ idle -- it is out2-only and out2 is CLOSED; the fold is the\n"
              "                            virtual center (v9.1.1: crosstalk cancellation + the HRTF convolution,\n"
-             "                            the same shaped sum on both mains)\n");
+             "                            the same shaped sum on both mains; v9.10.0 TRUE CENTER adds a\n"
+             "                            median-plane early-reflection tail -- floor bounce 3.8 ms at 0.15,\n"
+             "                            lateral/ceiling 7.5 ms at 0.09, each through an air-absorption LP,\n"
+             "                            IDENTICAL on FL and FR so the image stays at 0 degrees)\n");
     } else {
         tlog("[twinspeak] route out2     : L = R = %.2f*ch3(center) ONLY -- the mask isolates ch3 for this device alone\n"
                "[twinspeak] route out2     : (out2 is NOT a clone of the program audio) + %.0f Hz @ %.2f%% keep-alive\n",
@@ -7202,7 +7393,7 @@ static int engineMain(const std::string& iniPath, bool fgForce,
     };
     const double ep1 = estPathOf(0), ep2 = g_centerFold ? 0.0 : estPathOf(1);
     if (g_centerFold)
-        tlog("[twinspeak] align          : delay1 +%d ms -- out2 is EMPTY: no center leg to align (the center fold\n"
+        tlog("[twinspeak] align          : delay1 +%d ms -- out2 is CLOSED: no center leg to align (the center fold\n"
              "                            rides leg1's own path, bit-exact; delay2_ms is inert until leg2 returns)\n",
              (int)(g_cfg.delay1Ms + 0.5f));
     else {
@@ -7226,7 +7417,7 @@ static int engineMain(const std::string& iniPath, bool fgForce,
              (int)(g_cfg.offset3Ms + 0.5f), ep3 - ep1);
     }
     if (g_centerFold)
-        tlog("[twinspeak] route check    : out2 is EMPTY -- center (ch3) FOLDS onto out1's FL/FR at gain_center, the\n"
+        tlog("[twinspeak] route check    : out2 is CLOSED -- center (ch3) FOLDS onto out1's FL/FR at gain_center, the\n"
              "                            same mask protecting it; out1 plays ch1/ch2 + the LFE fold + the\n"
              "                            center fold; the rears (ch7/ch8) and the sides (ch5/ch6, the v8.4.6 fold)\n"
              "                            play ONLY on out3, devices permitting\n");
@@ -7253,7 +7444,7 @@ static int engineMain(const std::string& iniPath, bool fgForce,
     if (g_cfg.pinOutputs)
         tlog("[twinspeak] output pins   : every WASAPI leg's endpoint forced 100%%/unmuted -- re-checked every 2 s\n");
     tlog("[twinspeak] start order   : %s\n",
-           g_leg[1].disabled ? "out2 is EMPTY -- leg1 opens first, the rears follow; the center rides the FL/FR fold" :
+           g_leg[1].disabled ? "out2 is CLOSED -- leg1 opens first, the rears follow; the center rides the FL/FR fold" :
            "out2 (center) FIRST -- its device opens first; out1 follows (v9.5.1: the order is integrated)");
     tlog("[twinspeak] dac yield     : %s -- the leg whose device IS the Windows default render endpoint\n"
            "                            is released the same second (WASAPI device freed) so the main\n"
@@ -7261,7 +7452,7 @@ static int engineMain(const std::string& iniPath, bool fgForce,
            "                            moment the default moves elsewhere (yield_default)\n",
            g_cfg.yieldDefault ? "ON" : "off");
     if (g_leg[1].disabled)
-        tlog("[twinspeak] chimes        : %s -- but out2 is EMPTY (no center device): the signature rides the\n"
+        tlog("[twinspeak] chimes        : %s -- but out2 is CLOSED (no separate center device): the signature rides the\n"
              "                            center speaker only, so it stays silent this run\n",
              g_cfg.chimes ? "on" : "off");
     else if (g_cfg.chimes) {
