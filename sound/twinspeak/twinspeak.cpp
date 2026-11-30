@@ -1228,11 +1228,11 @@ static void mixBlock(int idx, const float* sc, float* chunk, size_t n);
 static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
                         const float gRL, const float gRR, const float gSL, const float gSR,
                         const float gC, bool cLive, bool slLive, bool srLive,
-                        bool rlLive, bool rrLive, bool combAdv,
+                        bool rlLive, bool rrLive, bool decAdv,
                         const float* sc, float* chunk, const size_t n);
 static void centerEqFlushZ();
 static void surroundBassFlushZ();
-static void rearCombFlushZ();
+static void rearDecFlushZ();
 static void rearPlaceFoldFlushZ();
 static void rearPlaceNativeFlushZ();
 static void centerVirtualFlushZ();
@@ -1519,7 +1519,7 @@ static void bufferSwitchFill(int idx, float* out, size_t frameCount) {
         }
         if (skipMix) {
             if (idx == 1) centerEqFlushZ();
-            if (idx == 0) { surroundBassFlushZ(); rearCombFlushZ(); rearPlaceFoldFlushZ(); centerVirtualFlushZ(); }
+            if (idx == 0) { surroundBassFlushZ(); rearDecFlushZ(); rearPlaceFoldFlushZ(); centerVirtualFlushZ(); }
             if (idx == 2) rearPlaceNativeFlushZ();
         } else {
             mixBlock(idx, mixSrc, dst, produced);
@@ -1862,30 +1862,41 @@ static void surroundBassInit() {
     g_sbeq.z1L = g_sbeq.z2L = 0.0f;
     g_sbeq.z1R = g_sbeq.z2R = 0.0f;
 }
-static constexpr float kRearCombMs   = 0.51f;
-static constexpr int   kRearCombInt  = 24;
-static constexpr float kRearCombFrac = 0.48f;
-static_assert(kRearCombInt + 2 <= 32, "the comb lines must hold both taps");
+static constexpr int   kRearApD1  = 29;
+static constexpr int   kRearApD2  = 113;
+static constexpr float kRearApG1  = 0.68f;
+static constexpr float kRearApG2  = 0.62f;
+static_assert(kRearApD1 + 2 <= 256 && kRearApD2 + 2 <= 256,
+              "the decorrelator lines must hold both taps");
 static constexpr float kSurroundSplit = 0.6f;
-struct RearComb {
-    float bufL[32] = {};
-    float bufR[32] = {};
-    int   idx = 0;
-};
-static RearComb g_rcomb;
-static void rearCombFlushZ()
+static inline float rearApStage(const float x, float* buf, int& idx,
+                                const int d, const float g)
 {
-    memset(g_rcomb.bufL, 0, sizeof(g_rcomb.bufL));
-    memset(g_rcomb.bufR, 0, sizeof(g_rcomb.bufR));
+    const int p   = (idx + 256 - d) & 255;
+    const float y = buf[p] - g * x;
+    buf[idx] = x + g * y;
+    idx = (idx + 1) & 255;
+    return y;
+}
+struct RearAllpass {
+    float buf[2][256] = {};
+    int   idx[2] = {0, 0};
+};
+static RearAllpass g_rdecL;
+static RearAllpass g_rdecR;
+static void rearDecFlushZ()
+{
+    memset(g_rdecL.buf, 0, sizeof(g_rdecL.buf));
+    memset(g_rdecR.buf, 0, sizeof(g_rdecR.buf));
+    g_rdecL.idx[0] = g_rdecL.idx[1] = 0;
+    g_rdecR.idx[0] = g_rdecR.idx[1] = 0;
     lfePsyFlushZ(2);
 }
-static inline float rearCombRun(const float x, float* buf, const int idx)
+static inline float rearDecRun(const float x, RearAllpass& ap, const bool adv)
 {
-    const int   i24 = (idx + 32 - kRearCombInt) & 31;
-    const int   i25 = (idx + 32 - kRearCombInt - 1) & 31;
-    const float d   = (1.0f - kRearCombFrac) * buf[i24] + kRearCombFrac * buf[i25];
-    buf[idx] = x;
-    return x + d;
+    if (!adv) return x;
+    const float y1 = rearApStage(x, ap.buf[0], ap.idx[0], kRearApD1, kRearApG1);
+    return rearApStage(y1, ap.buf[1], ap.idx[1], kRearApD2, kRearApG2);
 }
 static constexpr int   kRearXInt  = 40;
 static constexpr float kRearXFrac = 0.84f;
@@ -2312,10 +2323,10 @@ struct MixJob {
     size_t       n  = 0;
     bool centerFold = false, cLive = false;
     bool sbOn = false, slLive = false, srLive = false;
-    bool rlLive = false, rrLive = false, combAdv = false;
+    bool rlLive = false, rrLive = false, decAdv = false;
     float sbZ1L = 0.0f, sbZ2L = 0.0f, sbZ1R = 0.0f, sbZ2R = 0.0f;
-    float rcBufL[32] = {}, rcBufR[32] = {};
-    int   rcIdx = 0;
+    float rdBufL[2][256] = {}, rdBufR[2][256] = {};
+    int   rdIdx = 0;
     CenterVirtual cvc;
     float mask = 1.0f;
 };
@@ -2324,8 +2335,8 @@ static std::atomic<long> g_mixSeq{0};
 struct alignas(64) MixLaneOut {
     float term[kScratchFrames] = {};
     float sbZ1L = 0.0f, sbZ2L = 0.0f, sbZ1R = 0.0f, sbZ2R = 0.0f;
-    float rcBufL[32] = {}, rcBufR[32] = {};
-    int   rcIdx = 0;
+    float rdBufL[2][256] = {}, rdBufR[2][256] = {};
+    int   rdIdx = 0;
     CenterVirtual cvc;
     float mask = 1.0f;
     std::atomic<long> landed{0};
@@ -2345,9 +2356,9 @@ static void mixCrewLane(const MixJob& j, const int lane, MixLaneOut& out)
 {
     out.sbZ1L = j.sbZ1L; out.sbZ2L = j.sbZ2L;
     out.sbZ1R = j.sbZ1R; out.sbZ2R = j.sbZ2R;
-    memcpy(out.rcBufL, j.rcBufL, sizeof(out.rcBufL));
-    memcpy(out.rcBufR, j.rcBufR, sizeof(out.rcBufR));
-    out.rcIdx = j.rcIdx;
+    memcpy(out.rdBufL, j.rdBufL, sizeof(out.rdBufL));
+    memcpy(out.rdBufR, j.rdBufR, sizeof(out.rdBufR));
+    out.rdIdx = j.rdIdx;
     out.cvc   = j.cvc;
     out.mask  = j.mask;
     const size_t n = j.n;
@@ -2376,35 +2387,33 @@ static void mixCrewLane(const MixJob& j, const int lane, MixLaneOut& out)
             out.sbZ1R = z1; out.sbZ2R = z2;
         }
     } else if (lane == 3) {
-        float buf[32];
-        memcpy(buf, j.rcBufL, sizeof(buf));
-        int idx = j.rcIdx;
+        RearAllpass ap;
+        memcpy(ap.buf, j.rdBufL, sizeof(ap.buf));
+        ap.idx[0] = j.rdIdx & 127;
+        ap.idx[1] = j.rdIdx >> 7;
         if (j.rlLive) {
-            for (size_t i = 0; i < n; ++i) {
-                out.term[i] = rearCombRun(sc[i * kInCh + 6], buf, idx);
-                if (j.combAdv) { if (++idx >= 32) idx = 0; }
-            }
+            for (size_t i = 0; i < n; ++i)
+                out.term[i] = rearDecRun(sc[i * kInCh + 6], ap, j.decAdv);
         } else {
             for (size_t i = 0; i < n; ++i) out.term[i] = 0.0f;
-            if (j.combAdv) for (size_t i = 0; i < n; ++i) { if (++idx >= 32) idx = 0; }
+            if (j.decAdv) for (size_t i = 0; i < n; ++i) rearDecRun(0.0f, ap, true);
         }
-        memcpy(out.rcBufL, buf, sizeof(out.rcBufL));
-        out.rcIdx = idx;
+        memcpy(out.rdBufL, ap.buf, sizeof(out.rdBufL));
+        out.rdIdx = (ap.idx[1] << 7) | ap.idx[0];
     } else {
-        float buf[32];
-        memcpy(buf, j.rcBufR, sizeof(buf));
-        int idx = j.rcIdx;
+        RearAllpass ap;
+        memcpy(ap.buf, j.rdBufR, sizeof(ap.buf));
+        ap.idx[0] = j.rdIdx & 127;
+        ap.idx[1] = j.rdIdx >> 7;
         if (j.rrLive) {
-            for (size_t i = 0; i < n; ++i) {
-                out.term[i] = rearCombRun(sc[i * kInCh + 7], buf, idx);
-                if (j.combAdv) { if (++idx >= 32) idx = 0; }
-            }
+            for (size_t i = 0; i < n; ++i)
+                out.term[i] = rearDecRun(sc[i * kInCh + 7], ap, j.decAdv);
         } else {
             for (size_t i = 0; i < n; ++i) out.term[i] = 0.0f;
-            if (j.combAdv) for (size_t i = 0; i < n; ++i) { if (++idx >= 32) idx = 0; }
+            if (j.decAdv) for (size_t i = 0; i < n; ++i) rearDecRun(0.0f, ap, true);
         }
-        memcpy(out.rcBufR, buf, sizeof(out.rcBufR));
-        out.rcIdx = idx;
+        memcpy(out.rdBufR, ap.buf, sizeof(out.rdBufR));
+        out.rdIdx = (ap.idx[1] << 7) | ap.idx[0];
     }
 }
 static BOOL (WINAPI *g_pWaitOnAddress)(volatile VOID*, PVOID, SIZE_T, DWORD) = nullptr;
@@ -2518,7 +2527,7 @@ static void mixCrewShutdown()
 static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
                         const float gRL, const float gRR, const float gSL, const float gSR,
                         const float gC, bool cLive, bool slLive, bool srLive,
-                        bool rlLive, bool rrLive, bool combAdv,
+                        bool rlLive, bool rrLive, bool decAdv,
                         const float* sc, float* chunk, const size_t n)
 {
     MixJob j;
@@ -2526,12 +2535,12 @@ static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
     j.centerFold = g_centerFold;
     j.cLive = cLive;
     j.sbOn = g_sbeq.on;  j.slLive = slLive;  j.srLive = srLive;
-    j.rlLive = rlLive;   j.rrLive = rrLive;  j.combAdv = combAdv;
+    j.rlLive = rlLive;   j.rrLive = rrLive;  j.decAdv = decAdv;
     j.sbZ1L = g_sbeq.z1L; j.sbZ2L = g_sbeq.z2L;
     j.sbZ1R = g_sbeq.z1R; j.sbZ2R = g_sbeq.z2R;
-    memcpy(j.rcBufL, g_rcomb.bufL, sizeof(j.rcBufL));
-    memcpy(j.rcBufR, g_rcomb.bufR, sizeof(j.rcBufR));
-    j.rcIdx = g_rcomb.idx;
+    memcpy(j.rdBufL, g_rdecL.buf, sizeof(j.rdBufL));
+    memcpy(j.rdBufR, g_rdecR.buf, sizeof(j.rdBufR));
+    j.rdIdx = (g_rdecL.idx[1] << 7) | g_rdecL.idx[0];
     j.cvc = g_cvc;
     j.mask = g_cvcMask;
     bool crew = g_cfg.parallelMix &&
@@ -2637,9 +2646,12 @@ static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
     }
     g_sbeq.z1L = L5->sbZ1L; g_sbeq.z2L = L5->sbZ2L;
     g_sbeq.z1R = L6->sbZ1R; g_sbeq.z2R = L6->sbZ2R;
-    memcpy(g_rcomb.bufL, L6r->rcBufL, sizeof(g_rcomb.bufL));
-    memcpy(g_rcomb.bufR, L7r->rcBufR, sizeof(g_rcomb.bufR));
-    g_rcomb.idx = L6r->rcIdx;
+    memcpy(g_rdecL.buf, L6r->rdBufL, sizeof(g_rdecL.buf));
+    memcpy(g_rdecR.buf, L7r->rdBufR, sizeof(g_rdecR.buf));
+    g_rdecL.idx[0] = L6r->rdIdx & 127;
+    g_rdecL.idx[1] = L6r->rdIdx >> 7;
+    g_rdecR.idx[0] = L7r->rdIdx & 127;
+    g_rdecR.idx[1] = L7r->rdIdx >> 7;
     g_cvc = Lc->cvc;
     g_cvcMask = Lc->mask;
 }
@@ -2667,17 +2679,17 @@ static void mixBlock(int idx, const float* sc, float* chunk, size_t n) {
                 if (sc[i * kInCh + 7] != 0.0f) rrLive = true;
                 if (rlLive && rrLive) break;
             }
-            if (!rlLive) memset(g_rcomb.bufL, 0, sizeof(g_rcomb.bufL));
-            if (!rrLive) memset(g_rcomb.bufR, 0, sizeof(g_rcomb.bufR));
+            if (!rlLive) memset(g_rdecL.buf, 0, sizeof(g_rdecL.buf));
+            if (!rrLive) memset(g_rdecR.buf, 0, sizeof(g_rdecR.buf));
         }
-        const bool combAdv = g_rearFold && (rlLive || rrLive);
+        const bool decAdv = g_rearFold && (rlLive || rrLive);
         bool cLive = false;
         if (g_centerFold)
             for (size_t i = 0; i < n; ++i)
                 if (sc[i * kInCh + 2] != 0.0f) { cLive = true; break; }
         if (!cLive && g_centerFold) centerVirtualFlushZ();
         mixCrewLeg1(gL, gR, gLfe, gRL, gRR, gSL, gSR, g_cfg.gainCenter, cLive,
-                    slLive, srLive, rlLive, rrLive, combAdv, sc, chunk, n);
+                    slLive, srLive, rlLive, rrLive, decAdv, sc, chunk, n);
     } else if (idx == 1) {
         const float gC = g_cfg.gainCenter;
         const float lfe4g = (g_lfeFoldLeg == 1) ? g_cfg.gainLfe : 0.0f;
@@ -2864,7 +2876,11 @@ static void writeTemplate(const char* path) {
         "; already playing, and THAT leg's outputs gain gain_lfe*ch4 (LFE).\n"
         "; offset4_ms stays retired.\n"
         "; v9.1.0: the rears' fold to the mains (empty leg3) runs through a\n"
-        "; 0.51 ms comb -- the EQ-APO rear effect, built in. A REAL leg3\n"
+        "; two-stage all-pass decorrelator (v9.8.0, replacing the 0.51 ms\n"
+        "; comb -- the comb's rippled magnitude colored the fold; the all-\n"
+        "; pass keeps it perfectly flat and decorrelates by phase alone,\n"
+        "; 2.96 ms per side, the SAME chain on both sides so the rear image stays put).\n"
+        "; A REAL leg3\n"
         "; splits the surround 60/60: the mains carry it with the phase\n"
         "; trick AND the rears carry it natively, both at 60%.\n"
         "; v9.7.0 REAR PLACEMENT: the rears and surrounds run through a\n"
@@ -3708,7 +3724,7 @@ static void landReopenedRing(int idx) {
         L.raw.discardOldest((size_t)(have - want));
     if (idx == 0) {
         surroundBassFlushZ();
-        rearCombFlushZ();
+        rearDecFlushZ();
         rearPlaceFoldFlushZ();
         centerVirtualFlushZ();
     } else if (idx == 1) {
@@ -4814,7 +4830,8 @@ static void guiBuildPages(HWND w) {
     note(w, COLB_X, 336,
          "empty leg2 = simulated center: mains must be a stereo pair (2.1 with the\n"
          "sub if you have one); the center plays via HRTF + XTC.\n"
-         "empty leg3 = simulated surround + rears: the rears fold with a 0.51 ms comb,\n"
+         "empty leg3 = simulated surround + rears: the rears fold through a flat\n"
+         "all-pass decorrelator (no comb coloration),\n"
          "the surround with frequency-boosted L/R phase inversion, wider than L/R alone.", 4);
     g_tab = 1;
     header(w, COLA_X, KHDR_Y, "TIMING");
