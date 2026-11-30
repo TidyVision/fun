@@ -56,7 +56,7 @@
 #include <cstdarg>
 #include <objbase.h>
 #include <avrt.h>
-#define TWS_VERSION "9.6.5"
+#define TWS_VERSION "9.11.0"
 #include <propsys.h>
 #include <propidl.h>
 #include <mmdeviceapi.h>
@@ -2141,6 +2141,7 @@ struct CenterVirtual {
     float rline[512] = {};
     int   ridx = 0;
     float rz1[2] = {}, rz2[2] = {};
+    float vz1[5] = {}, vz2[5] = {};
 };
 static CenterVirtual g_cvc;
 static void centerVirtualFlushZ()
@@ -2158,6 +2159,8 @@ static void centerVirtualFlushZ()
     g_cvc.ridx = 0;
     g_cvc.rz1[0] = 0.0f; g_cvc.rz1[1] = 0.0f;
     g_cvc.rz2[0] = 0.0f; g_cvc.rz2[1] = 0.0f;
+    memset(g_cvc.vz1, 0, sizeof(g_cvc.vz1));
+    memset(g_cvc.vz2, 0, sizeof(g_cvc.vz2));
 }
 static float              g_cvcMask = 1.0f;
 static std::atomic<float> g_cvcMaskTarget{1.0f};
@@ -2284,8 +2287,47 @@ static DWORD WINAPI cvcEstimatorThread(LPVOID)
     }
     return 0;
 }
+struct CvcVoice {
+    float b0[5] = {1,1,1,1,1}, b1[5] = {0,0,0,0,0}, b2[5] = {0,0,0,0,0};
+    float a1[5] = {0,0,0,0,0}, a2[5] = {0,0,0,0,0};
+};
+static CvcVoice g_cvq;
+static void centerVoicingInit()
+{
+    struct Spec { int type; double f, q, g; };
+    static const Spec vspec[5] = {
+        { 0,   60.0, 0.80, +1.0 },
+        { 0,  450.0, 0.90, -1.0 },
+        { 1,  105.0, 0.71, -3.0 },
+        { 0, 3000.0, 0.85, +2.0 },
+        { 1, 8000.0, 0.71, -4.0 },
+    };
+    for (int s = 0; s < 5; ++s) {
+        const double A     = pow(10.0, vspec[s].g / 40.0);
+        const double w0    = kTwoPi * vspec[s].f / (double)kSampleRate;
+        const double alpha = sin(w0) / (2.0 * vspec[s].q);
+        const double c     = cos(w0);
+        double b0, b1, b2, a0, a1, a2;
+        if (vspec[s].type == 1) {
+            const double sa = 2.0 * sqrt(A) * alpha;
+            b0 = A * ((A + 1.0) + (A - 1.0) * c + sa);
+            b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * c);
+            b2 = A * ((A + 1.0) + (A - 1.0) * c - sa);
+            a0 = (A + 1.0) - (A - 1.0) * c + sa;
+            a1 = 2.0 * ((A - 1.0) - (A + 1.0) * c);
+            a2 = (A + 1.0) - (A - 1.0) * c - sa;
+        } else {
+            b0 = 1.0 + alpha * A;        b1 = -2.0 * c;          b2 = 1.0 - alpha * A;
+            a0 = 1.0 + alpha / A;        a1 = -2.0 * c;          a2 = 1.0 - alpha / A;
+        }
+        g_cvq.b0[s] = (float)(b0 / a0); g_cvq.b1[s] = (float)(b1 / a0);
+        g_cvq.b2[s] = (float)(b2 / a0); g_cvq.a1[s] = (float)(a1 / a0);
+        g_cvq.a2[s] = (float)(a2 / a0);
+    }
+}
 static void centerVirtualInit()
 {
+    centerVoicingInit();
     float sum = 0.0f;
     for (int i = 0; i < 4; ++i) sum += kCvcHrTapG[i];
     for (int i = 0; i < 4; ++i) g_cvc.hg[i] = kCvcHrTapG[i] / sum;
@@ -2354,15 +2396,16 @@ static void centerVirtualShutdown()
 }
 static inline float cvRun(const float x, CenterVirtual& cv, float& mask)
 {
+    const float ev = rearArmChain(x, g_cvq.b0, g_cvq.b1, g_cvq.b2, g_cvq.a1, g_cvq.a2, cv.vz1, cv.vz2, 5);
     const int   i12 = (cv.xidx + 16 - kCvcXtcInt) & 15;
     const int   i13 = (cv.xidx + 16 - kCvcXtcInt - 1) & 15;
     const float d   = (1.0f - kCvcXtcFrac) * cv.xdl[i12] + kCvcXtcFrac * cv.xdl[i13];
-    cv.xdl[cv.xidx] = x;
+    cv.xdl[cv.xidx] = ev;
     if (++cv.xidx >= 16) cv.xidx = 0;
     const float dh  = cv.hpB0 * d + cv.hpZ1;
     cv.hpZ1 = cv.hpB1 * d - cv.hpA1 * dh + cv.hpZ2;
     cv.hpZ2 = cv.hpB2 * d - cv.hpA2 * dh;
-    const float y   = x - kCvcXtcA * dh;
+    const float y   = ev - kCvcXtcA * dh;
     cv.hline[cv.hidx] = y;
     const int iA = (cv.hidx + 32 - kCvcHrTapK[1]) & 31;
     const int iB = (cv.hidx + 32 - kCvcHrTapK[2]) & 31;
@@ -2373,12 +2416,12 @@ static inline float cvRun(const float x, CenterVirtual& cv, float& mask)
     const int   xi12 = (cv.xidx2 + 16 - kCvcXtcInt) & 15;
     const int   xi13 = (cv.xidx2 + 16 - kCvcXtcInt - 1) & 15;
     const float xd   = (1.0f - kCvcXtcFrac) * cv.xrng[xi12] + kCvcXtcFrac * cv.xrng[xi13];
-    cv.xrng[cv.xidx2] = x;
+    cv.xrng[cv.xidx2] = ev;
     if (++cv.xidx2 >= 16) cv.xidx2 = 0;
     const int   yi24 = (cv.bidx + 32 - kCvcXtcInt * 2) & 31;
     const int   yi25 = (cv.bidx + 32 - kCvcXtcInt * 2 - 1) & 31;
     const float yd   = (1.0f - kCvcXtcFrac) * cv.brng[yi24] + kCvcXtcFrac * cv.brng[yi25];
-    const float zB   = kCvcShufG * yd + x - xd;
+    const float zB   = kCvcShufG * yd + ev - xd;
     cv.brng[cv.bidx] = zB;
     if (++cv.bidx >= 32) cv.bidx = 0;
     mask += kCvcMaskSm * (g_cvcMaskTarget.load(std::memory_order_relaxed) - mask);
@@ -3002,7 +3045,7 @@ static void writeTemplate(const char* path) {
     FILE* f = fopen(path, "w");
     if (!f) return;
     fprintf(f,
-        "; twinspeak v9.10.0 config -- BIT-EXACT ASIO-strict engine: out1 = L/R + LFE fold,\n"
+        "; twinspeak v9.11.0 config -- BIT-EXACT ASIO-strict engine: out1 = L/R + LFE fold,\n"
         "; out2 = center ONLY, out3 = the rear pair ON ONE DEVICE + the v8.4.6 side\n"
         "; folds (ch5 onto the left output, ch6 onto the right; optional; an EMPTY\n"
         "; device keeps the rears silent), no resampler anywhere.\n"
@@ -3072,6 +3115,19 @@ static void writeTemplate(const char* path) {
         "; 0-degree source; the reflection pair is IDENTICAL on FL and FR,\n"
         "; so the image stays put while gaining the room density a real\n"
         "; center speaker would give you.\n"
+        "; v9.11.0 THE DIALS + CENTER PARITY: the GUI's GAIN page swaps\n"
+        "; the eight edit boxes for rotary dials that commit LIVE -- the\n"
+        "; mix loop reads the gains every block, so a dial moves the\n"
+        "; running sound with no restart; APPLY + RESTART only writes the\n"
+        "; ini. The dials span 0 to 2.00 in 0.01 steps (drag vertically,\n"
+        "; arrow keys, mouse wheel). The virtual center also gained the\n"
+        "; layer it lacked against the rears: a hardcoded 5-band on-axis\n"
+        "; voicing (60 Hz +1, 450 Hz -1, low shelf 105 Hz -3, 3 kHz\n"
+        "; presence +2, high shelf 8 kHz -4) ahead of the XTC + HRTF\n"
+        "; chain, the rears' pinna/shoulder EQ pattern. The direct path\n"
+        "; stays CLEAN like the rears' -- the air low-pass rides only the\n"
+        "; reflection taps -- so the center is voiced, distanced and\n"
+        "; room-ified on the same physics as the rears.\n"
         "\n"
         "; ALIGNMENT DELAY (v6.1): delay1_ms / delay2_ms push ONE leg's output\n"
         "; later by whole milliseconds -- a BIT-EXACT ring delay: the leg's ring\n"
@@ -4121,6 +4177,8 @@ enum {
     IDC_OUT3, IDC_GAIN_RL, IDC_GAIN_RR, IDC_OFF3,
     IDC_OUT4,
     IDC_GAIN_SL, IDC_GAIN_SR,
+    IDC_DIAL_L, IDC_DIAL_R, IDC_DIAL_RL, IDC_DIAL_RR,
+    IDC_DIAL_LFE, IDC_DIAL_CTR, IDC_DIAL_SL, IDC_DIAL_SR,
     IDC_ACLOCK,
 };
 static HWND      g_hwnd          = nullptr;
@@ -4554,6 +4612,163 @@ static LRESULT CALLBACK sldProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     }
     return DefWindowProcA(h, m, wp, lp);
 }
+struct Dial { int pos; bool drag; };
+static std::map<HWND, Dial> g_dial;
+static int dialGetPos(HWND h) {
+    const auto it = g_dial.find(h);
+    return it != g_dial.end() ? it->second.pos : 0;
+}
+static void dialSetPos(HWND h, int p, bool redraw) {
+    const auto it = g_dial.find(h);
+    if (it == g_dial.end()) return;
+    if (p < 0) p = 0;
+    if (p > 200) p = 200;
+    it->second.pos = p;
+    if (redraw) InvalidateRect(h, nullptr, FALSE);
+}
+static void dialPaint(HWND h) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(h, &ps);
+    RECT rc;
+    GetClientRect(h, &rc);
+    FillRect(dc, &rc, g_brPanel);
+    const Dial& d = g_dial[h];
+    const float t  = (float)d.pos / 200.0f;
+    const int   w0 = rc.right - rc.left, h0 = rc.bottom - rc.top;
+    const float cx = w0 * 0.5f, cy = h0 * 0.5f;
+    const float rad = (w0 < h0 ? w0 : h0) * 0.5f - 3.0f;
+    Gdiplus::Graphics g(dc);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    const float a0 = 135.0f, a1 = 405.0f;
+    {
+        Gdiplus::Pen pb(GCol(guic::cLine), 3.0f);
+        pb.SetStartCap(Gdiplus::LineCapRound);
+        pb.SetEndCap(Gdiplus::LineCapRound);
+        g.DrawArc(&pb, cx - rad, cy - rad, rad * 2.0f, rad * 2.0f, a0, a1 - a0);
+        if (t > 0.002f) {
+            Gdiplus::Pen pa(GCol(guic::cAccentDk), 3.0f);
+            pa.SetStartCap(Gdiplus::LineCapRound);
+            pa.SetEndCap(Gdiplus::LineCapRound);
+            g.DrawArc(&pa, cx - rad, cy - rad, rad * 2.0f, rad * 2.0f, a0, (a1 - a0) * t);
+        }
+    }
+    {
+        Gdiplus::GraphicsPath* p = guiRoundPath(
+            Gdiplus::Rect((int)(cx - rad * 0.62f), (int)(cy - rad * 0.62f),
+                          (int)(rad * 1.24f), (int)(rad * 1.24f)), (int)(rad * 0.62f));
+        Gdiplus::SolidBrush fb(GCol(d.drag ? guic::cPanelHi : guic::cPanel2));
+        Gdiplus::Pen        pb(GCol(d.drag ? guic::cAccent : guic::cLine), 1.0f);
+        g.FillPath(&fb, p);
+        g.DrawPath(&pb, p);
+        delete p;
+        const float ang = (a0 + (a1 - a0) * t) * 3.14159265f / 180.0f;
+        const float ir = rad * 0.20f, orR = rad * 0.86f;
+        Gdiplus::Pen np(GCol(guic::cText), 2.0f);
+        g.DrawLine(&np, cx + ir * cosf(ang), cy + ir * sinf(ang),
+                        cx + orR * cosf(ang), cy + orR * sinf(ang));
+    }
+    if (GetFocus() == h) {
+        Gdiplus::Pen fp(GCol(guic::cAccent), 1.0f);
+        fp.SetDashStyle(Gdiplus::DashStyleDash);
+        g.DrawRectangle(&fp, Gdiplus::Rect(1, 1, w0 - 2, h0 - 2));
+    }
+    EndPaint(h, &ps);
+}
+static void dialUpdateFromY(HWND h, Dial& d, LPARAM lp) {
+    RECT rc;
+    GetClientRect(h, &rc);
+    const int y1 = rc.bottom - 6;
+    int y = (short)HIWORD(lp);
+    if (y < 6) y = 6;
+    if (y > y1) y = y1;
+    d.pos = (int)(0.5f + (float)(y1 - y) * 200.0f / (float)(y1 - 6));
+    InvalidateRect(h, nullptr, FALSE);
+}
+static LRESULT CALLBACK dialProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    Dial& d = g_dial[h];
+    switch (m) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_LBUTTONDOWN:
+        SetCapture(h);
+        SetFocus(h);
+        d.drag = true;
+        dialUpdateFromY(h, d, lp);
+        SendMessageA(GetParent(h), WM_HSCROLL, MAKEWPARAM(SB_THUMBTRACK, d.pos), (LPARAM)h);
+        return 0;
+    case WM_MOUSEMOVE:
+        if (d.drag && GetCapture() == h) {
+            dialUpdateFromY(h, d, lp);
+            SendMessageA(GetParent(h), WM_HSCROLL, MAKEWPARAM(SB_THUMBTRACK, d.pos), (LPARAM)h);
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+        d.drag = false;
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    case WM_LBUTTONUP:
+        if (d.drag) {
+            d.drag = false;
+            ReleaseCapture();
+            InvalidateRect(h, nullptr, FALSE);
+            SendMessageA(GetParent(h), WM_HSCROLL, MAKEWPARAM(SB_THUMBPOSITION, d.pos), (LPARAM)h);
+        }
+        return 0;
+    case WM_PAINT:
+        dialPaint(h);
+        return 0;
+    case WM_GETDLGCODE:
+        return DLGC_WANTARROWS;
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    case WM_KEYDOWN: {
+        int np = d.pos;
+        if      (wp == VK_LEFT || wp == VK_DOWN) np = d.pos - 4;
+        else if (wp == VK_RIGHT || wp == VK_UP)  np = d.pos + 4;
+        else break;
+        if (np < 0) np = 0;
+        if (np > 200) np = 200;
+        if (np != d.pos) {
+            d.pos = np;
+            InvalidateRect(h, nullptr, FALSE);
+            SendMessageA(GetParent(h), WM_HSCROLL, MAKEWPARAM(SB_THUMBTRACK, d.pos), (LPARAM)h);
+        }
+        return 0; }
+    case WM_MOUSEWHEEL: {
+        int np = d.pos + ((short)HIWORD(wp) > 0 ? 4 : -4);
+        if (np < 0) np = 0;
+        if (np > 200) np = 200;
+        if (np != d.pos) {
+            d.pos = np;
+            InvalidateRect(h, nullptr, FALSE);
+            SendMessageA(GetParent(h), WM_HSCROLL, MAKEWPARAM(SB_THUMBTRACK, d.pos), (LPARAM)h);
+        }
+        return 0; }
+    }
+    return DefWindowProcA(h, m, wp, lp);
+}
+static HWND mkDial(HWND w, int id, int x, int y, int side) {
+    const int dx = x, dy = y, dw2 = side, dh = side;
+    x = S(x); y = S(y); side = S(side);
+    static bool dialClass = false;
+    if (!dialClass) {
+        WNDCLASSA wc = {};
+        wc.lpfnWndProc   = dialProc;
+        wc.hCursor       = LoadCursor(nullptr, IDC_ARROW);
+        wc.lpszClassName = "ts_dial";
+        RegisterClassA(&wc);
+        dialClass = true;
+    }
+    HWND h = CreateWindowExA(0, "ts_dial", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                             x, y, side, side, w, (HMENU)(INT_PTR)id, nullptr, nullptr);
+    tsTrackChild(h, dx, dy, dw2, dh);
+    g_dial[h] = { 100, false };
+    InvalidateRect(h, nullptr, FALSE);
+    regPage(h);
+    return h;
+}
 static HWND mkSlider(HWND w, int id, int x, int y, int cw, int lo, int hi) {
     const int dx = x, dy = y, dw2 = cw;
     x = S(x); y = S(y); cw = S(cw);
@@ -4806,6 +5021,30 @@ static bool guiSaveIni() {
     fclose(f);
     return true;
 }
+static const char* kDialNames[8] = {
+    "gain_l", "gain_r", "gain_rl", "gain_rr",
+    "gain_lfe", "gain_center", "gain_sl", "gain_sr"
+};
+static void guiCommitDials(HWND w) {
+    float* dst[8] = { &g_cfg.gainL, &g_cfg.gainR, &g_cfg.gainRl, &g_cfg.gainRr,
+                      &g_cfg.gainLfe, &g_cfg.gainCenter, &g_cfg.gainSl, &g_cfg.gainSr };
+    const int ids[8] = { IDC_DIAL_L, IDC_DIAL_R, IDC_DIAL_RL, IDC_DIAL_RR,
+                         IDC_DIAL_LFE, IDC_DIAL_CTR, IDC_DIAL_SL, IDC_DIAL_SR };
+    for (int k = 0; k < 8; ++k) {
+        const HWND h = GetDlgItem(w, ids[k]);
+        if (h) *dst[k] = dialGetPos(h) * 0.01f;
+    }
+}
+static void guiDialsFromCfg(HWND w) {
+    const float src[8] = { g_cfg.gainL, g_cfg.gainR, g_cfg.gainRl, g_cfg.gainRr,
+                           g_cfg.gainLfe, g_cfg.gainCenter, g_cfg.gainSl, g_cfg.gainSr };
+    const int ids[8] = { IDC_DIAL_L, IDC_DIAL_R, IDC_DIAL_RL, IDC_DIAL_RR,
+                         IDC_DIAL_LFE, IDC_DIAL_CTR, IDC_DIAL_SL, IDC_DIAL_SR };
+    for (int k = 0; k < 8; ++k) {
+        const HWND h = GetDlgItem(w, ids[k]);
+        if (h) dialSetPos(h, (int)(src[k] * 100.0f + 0.5f), TRUE);
+    }
+}
 static float editFloat(HWND w, int id, float def) {
     char b[64]; GetDlgItemTextA(w, id, b, sizeof(b));
     return b[0] ? (float)atof(b) : def;
@@ -4831,14 +5070,7 @@ static void cfgFromControls(HWND w) {
     g_cfg.outputDevice2  = editStr(w, IDC_OUT2);
     g_cfg.outputDevice3  = editStr(w, IDC_OUT3);
     g_cfg.outputDevice4  = editStr(w, IDC_OUT4);
-    g_cfg.gainL     = editFloat(w, IDC_GAIN_L,  1.0f);
-    g_cfg.gainR     = editFloat(w, IDC_GAIN_R,  1.0f);
-    g_cfg.gainRl    = editFloat(w, IDC_GAIN_RL, 0.81f);
-    g_cfg.gainRr    = editFloat(w, IDC_GAIN_RR, 0.81f);
-    g_cfg.gainSl    = editFloat(w, IDC_GAIN_SL, 1.0f);
-    g_cfg.gainSr    = editFloat(w, IDC_GAIN_SR, 1.0f);
-    g_cfg.gainLfe   = editFloat(w, IDC_GAIN_LFE, 0.707f);
-    g_cfg.gainCenter= editFloat(w, IDC_GAIN_CTR, 1.0f);
+    guiCommitDials(w);
     g_cfg.delay1Ms = editFloat(w, IDC_DELAY1, 0.0f);
     g_cfg.delay2Ms = editFloat(w, IDC_DELAY2, 0.0f);
     g_cfg.offset3Ms = editFloat(w, IDC_OFF3, 0.0f);
@@ -4860,14 +5092,7 @@ static void controlsFromCfg(HWND w) {
     SetDlgItemTextA(w, IDC_OUT2,  g_cfg.outputDevice2.c_str());
     SetDlgItemTextA(w, IDC_OUT3,  g_cfg.outputDevice3.c_str());
     SetDlgItemTextA(w, IDC_OUT4,  g_cfg.outputDevice4.c_str());
-    snprintf(b, 64, "%g", g_cfg.gainL);      SetDlgItemTextA(w, IDC_GAIN_L, b);
-    snprintf(b, 64, "%g", g_cfg.gainR);      SetDlgItemTextA(w, IDC_GAIN_R, b);
-    snprintf(b, 64, "%g", g_cfg.gainRl);     SetDlgItemTextA(w, IDC_GAIN_RL, b);
-    snprintf(b, 64, "%g", g_cfg.gainRr);     SetDlgItemTextA(w, IDC_GAIN_RR, b);
-    snprintf(b, 64, "%g", g_cfg.gainSl);     SetDlgItemTextA(w, IDC_GAIN_SL, b);
-    snprintf(b, 64, "%g", g_cfg.gainSr);     SetDlgItemTextA(w, IDC_GAIN_SR, b);
-    snprintf(b, 64, "%g", g_cfg.gainLfe);    SetDlgItemTextA(w, IDC_GAIN_LFE, b);
-    snprintf(b, 64, "%g", g_cfg.gainCenter); SetDlgItemTextA(w, IDC_GAIN_CTR, b);
+    guiDialsFromCfg(w);
     snprintf(b, 64, "%g", g_cfg.delay1Ms); SetDlgItemTextA(w, IDC_DELAY1, b);
     snprintf(b, 64, "%g", g_cfg.delay2Ms); SetDlgItemTextA(w, IDC_DELAY2, b);
     snprintf(b, 64, "%g", g_cfg.offset3Ms); SetDlgItemTextA(w, IDC_OFF3, b);
@@ -4983,28 +5208,26 @@ static void guiBuildPages(HWND w) {
     regPage(b);
     note(w, COLA_X, 324,
          "We recommend you wait 10 seconds before doing the tick test to prepare the audio buffer preload for accurate latency compensation measurements between each audio device.", 3);
-    header(w, COLB_X, KHDR_Y, "GAIN");
+    header(w, COLB_X, KHDR_Y, "GAIN (dials -- live, SAVE writes the ini)");
     {
-        char bL[32], bR[32], bRL[32], bRR[32];
-        snprintf(bL,  32, "%g", g_cfg.gainL);
-        snprintf(bR,  32, "%g", g_cfg.gainR);
-        snprintf(bRL, 32, "%g", g_cfg.gainRl);
-        snprintf(bRR, 32, "%g", g_cfg.gainRr);
-        const char* lbl[4]  = { "gain_l", "gain_r", "gain_rl", "gain_rr" };
-        const int   ids[4]  = { IDC_GAIN_L, IDC_GAIN_R, IDC_GAIN_RL, IDC_GAIN_RR };
-        const char* vals[4] = { bL, bR, bRL, bRR };
-        quadRow(w, COLB_X, 118, 4, lbl, ids, vals);
+        static const char* lbl[4] = { "gain_l", "gain_r", "gain_rl", "gain_rr" };
+        static const int   ids[4] = { IDC_DIAL_L, IDC_DIAL_R, IDC_DIAL_RL, IDC_DIAL_RR };
+        const float val[4] = { g_cfg.gainL, g_cfg.gainR, g_cfg.gainRl, g_cfg.gainRr };
+        for (int k = 0; k < 4; ++k) {
+            mkLabel(w, 0, COLB_X + k * 100, 112, 92, lbl[k], g_fSml, 14);
+            dialSetPos(mkDial(w, ids[k], COLB_X + k * 100 + 24, 126, 44),
+                       (int)(val[k] * 100.0f + 0.5f), FALSE);
+        }
     }
     {
-        char bLfe[32], bCtr[32], bSL[32], bSR[32];
-        snprintf(bLfe, 32, "%g", g_cfg.gainLfe);
-        snprintf(bCtr, 32, "%g", g_cfg.gainCenter);
-        snprintf(bSL,  32, "%g", g_cfg.gainSl);
-        snprintf(bSR,  32, "%g", g_cfg.gainSr);
-        const char* lbl[4]  = { "gain_lfe", "gain_center", "gain_sl", "gain_sr" };
-        const int   ids[4]  = { IDC_GAIN_LFE, IDC_GAIN_CTR, IDC_GAIN_SL, IDC_GAIN_SR };
-        const char* vals[4] = { bLfe, bCtr, bSL, bSR };
-        quadRow(w, COLB_X, 156, 4, lbl, ids, vals);
+        static const char* lbl[4] = { "gain_lfe", "gain_center", "gain_sl", "gain_sr" };
+        static const int   ids[4] = { IDC_DIAL_LFE, IDC_DIAL_CTR, IDC_DIAL_SL, IDC_DIAL_SR };
+        const float val[4] = { g_cfg.gainLfe, g_cfg.gainCenter, g_cfg.gainSl, g_cfg.gainSr };
+        for (int k = 0; k < 4; ++k) {
+            mkLabel(w, 0, COLB_X + k * 100, 178, 92, lbl[k], g_fSml, 14);
+            dialSetPos(mkDial(w, ids[k], COLB_X + k * 100 + 24, 192, 44),
+                       (int)(val[k] * 100.0f + 0.5f), FALSE);
+        }
     }
     tglRow(w, COLB_X, 240, "enable_chime", IDC_TGL_CHIMES, g_cfg.chimes);
     row(w, COLB_X, 274, "chime_gain", IDC_CHIMGAIN, []{ char b[32]; snprintf(b,32,"%g",g_cfg.chimeGain); return std::string(b); }().c_str());
@@ -5870,12 +6093,14 @@ static void guiPaintFrame(HDC dc, int cw, int ch) {
     }
     const RECT kbr = { S(14), KLOG_BOTTOM, S(552), KCLI_H };
     guiAAString(g, dc, kbr,
-                "tab = next ctl   ctrl+tab = page   +shift = backwards   space = on/off   arrows = sliders",
+                "tab = next ctl   ctrl+tab = page   +shift = backwards   space = on/off   arrows = sliders/dials",
                 guic::cDim, g_fSml, 1);
     guiWatermark(g);
 }
 static bool anySliderDragging() {
     for (std::map<HWND, Sld>::const_iterator it = g_sld.begin(); it != g_sld.end(); ++it)
+        if (it->second.drag) return true;
+    for (std::map<HWND, Dial>::const_iterator it = g_dial.begin(); it != g_dial.end(); ++it)
         if (it->second.drag) return true;
     return false;
 }
@@ -6242,6 +6467,15 @@ static LRESULT CALLBACK guiWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         if (id == IDC_SLD_FREQ || id == IDC_SLD_GAIN || id == IDC_SLD_Q) {
             guiUpdateEqLabels(w);
             guiRepaintSlots(w);
+        }
+        if (id >= IDC_DIAL_L && id <= IDC_DIAL_SR) {
+            const int k = id - IDC_DIAL_L;
+            float* dst[8] = { &g_cfg.gainL, &g_cfg.gainR, &g_cfg.gainRl, &g_cfg.gainRr,
+                              &g_cfg.gainLfe, &g_cfg.gainCenter, &g_cfg.gainSl, &g_cfg.gainSr };
+            *dst[k] = dialGetPos((HWND)lp) * 0.01f;
+            char b[64];
+            snprintf(b, 64, "%s = %g (live)", kDialNames[k], *dst[k]);
+            guiSetStatus(w, b);
         }
         return 0; }
     case WM_CONTEXTMENU: {
@@ -7365,6 +7599,11 @@ static int engineMain(const std::string& iniPath, bool fgForce,
              "                            median-plane early-reflection tail -- floor bounce 3.8 ms at 0.15,\n"
              "                            lateral/ceiling 7.5 ms at 0.09, each through an air-absorption LP,\n"
              "                            IDENTICAL on FL and FR so the image stays at 0 degrees)\n");
+        tlog("[twinspeak] route out2     : TRUE CENTER voicing ON -- 5-band on-axis EQ (60 Hz +1, 450 Hz -1,\n"
+             "                            low shelf 105 Hz -3, 3 kHz presence +2, 8 kHz shelf -4) ahead of\n"
+             "                            the XTC + HRTF chain, the rears' pinna/shoulder EQ pattern; the\n"
+             "                            direct path stays CLEAN like the rears' -- the air LP rides the\n"
+             "                            reflection taps only\n");
     } else {
         tlog("[twinspeak] route out2     : L = R = %.2f*ch3(center) ONLY -- the mask isolates ch3 for this device alone\n"
                "[twinspeak] route out2     : (out2 is NOT a clone of the program audio) + %.0f Hz @ %.2f%% keep-alive\n",
