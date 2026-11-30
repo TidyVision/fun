@@ -130,10 +130,10 @@ struct Config {
     std::string outputDevice4;
     float       gainL          = 1.0f;
     float       gainR          = 1.0f;
-    float       gainLfe        = 0.4f;
+    float       gainLfe        = 0.707f;
     float       gainCenter     = 1.0f;
-    float       gainRl         = 1.0f;
-    float       gainRr         = 1.0f;
+    float       gainRl         = 0.81f;
+    float       gainRr         = 0.81f;
     float       gainSl         = 1.0f;
     float       gainSr         = 1.0f;
     bool        centerEq       = false;
@@ -2990,18 +2990,22 @@ static void writeTemplate(const char* path) {
         "output_device2 = Xtream\n"
         "output_device3 =\n"
         "\n"
-        "; optional mixes (gain_lfe = the LFE fold gain onto FL/FR; 1.0 = a\n"
-        ";                    unity fold; gain_rl/gain_rr scale the rear legs\n"
-        ";                    AND their v8.4.6 side folds; gain_center scales\n"
+        "; optional mixes (gain_lfe = the LFE fold gain onto FL/FR; 0.707 =\n"
+        ";                    -3 dB, the same fold level the virtual center\n"
+        ";                    uses, so the LFE fold matches the center fold;\n"
+        ";                    gain_rl/gain_rr scale the rear legs AND their\n"
+        ";                    v8.4.6 side folds; 0.81 = -1.8 dB, the level that\n"
+        ";                    keeps the decorrelated rears spatial but behind\n"
+        ";                    you, not pulling forward; gain_center scales\n"
         ";                    ch3 -- out2's mix, and the leg1 fold when\n"
         ";                    output_device2 is EMPTY)\n"
         "gain_l = 1.0\n"
         "gain_r = 1.0\n"
-        "gain_rl = 1.0\n"
-        "gain_rr = 1.0\n"
+        "gain_rl = 0.81\n"
+        "gain_rr = 0.81\n"
         "gain_sl = 1.0\n"
         "gain_sr = 1.0\n"
-        "gain_lfe = 0.4\n"
+        "gain_lfe = 0.707\n"
         "gain_center = 1.0\n"
         "\n"
         "; CENTER DIALOGUE EQ (v6.5.18): an opt-in peaking boost on the center\n"
@@ -4651,11 +4655,11 @@ static void cfgFromControls(HWND w) {
     g_cfg.outputDevice4  = editStr(w, IDC_OUT4);
     g_cfg.gainL     = editFloat(w, IDC_GAIN_L,  1.0f);
     g_cfg.gainR     = editFloat(w, IDC_GAIN_R,  1.0f);
-    g_cfg.gainRl    = editFloat(w, IDC_GAIN_RL, 1.0f);
-    g_cfg.gainRr    = editFloat(w, IDC_GAIN_RR, 1.0f);
+    g_cfg.gainRl    = editFloat(w, IDC_GAIN_RL, 0.81f);
+    g_cfg.gainRr    = editFloat(w, IDC_GAIN_RR, 0.81f);
     g_cfg.gainSl    = editFloat(w, IDC_GAIN_SL, 1.0f);
     g_cfg.gainSr    = editFloat(w, IDC_GAIN_SR, 1.0f);
-    g_cfg.gainLfe   = editFloat(w, IDC_GAIN_LFE, 0.4f);
+    g_cfg.gainLfe   = editFloat(w, IDC_GAIN_LFE, 0.707f);
     g_cfg.gainCenter= editFloat(w, IDC_GAIN_CTR, 1.0f);
     g_cfg.delay1Ms = editFloat(w, IDC_DELAY1, 0.0f);
     g_cfg.delay2Ms = editFloat(w, IDC_DELAY2, 0.0f);
