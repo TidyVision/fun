@@ -3877,17 +3877,17 @@ static size_t             g_periodFrames[4]   = {96, 96, 96, 96}; // real device
 // sits where consumer USB silicon lives natively (16 whole 1-ms USB
 // frames, past the 10 ms shared-mode default). The EMA alpha scales
 // with it; the anchor/health/servo key off the negotiated period.
-static constexpr unsigned kOutPeriodFrames   = 240;  // v9.6.1: 384x2 -- the same 16 ms of exclusive buffer the
+static constexpr unsigned kOutPeriodFrames   = 256;  // v9.6.1: 384x2 -- the same 16 ms of exclusive buffer the
                                                      // field proved at 768x1, now with a period boundary every
                                                      // 8 ms (half the wait before any correction is visible)
 static constexpr unsigned kOutPeriods        = 3;    // v9.6.1: 384 fr x2 periods = 768 fr total, 16.0 ms
 // ---- v9.5.0 PACKET MODE constants (per-leg trim servo + async sampler) ----
 // Pure-P, zero-centered: trim = clamp(kPktPpmPerFrame * err, +-kPktMaxPpm).
-// 50 ppm/frame: a 1 ms (48 fr) depth error bends the rate 0.24%; the cap
+// 100 ppm/frame: a 2 ms (96 fr) depth error bends the rate 0.24%; the cap
 // (4000 ppm = 0.4%) drains a 4096-fr cable burst in ~21 s with NO click
 // (a rate bend has no discontinuity; the warden's 240-fr skip clicked).
-static constexpr long kPktPpmPerFrame = 50;
-static constexpr long kPktFloorFr    = 240;  // v9.5.6: 8.0 ms -- one VAC burst minus the margin the corrected
+static constexpr long kPktPpmPerFrame = 100;
+static constexpr long kPktFloorFr    = 256;  // v9.5.6: 8.0 ms -- one VAC burst minus the margin the corrected
                                               // deadline-form jitter sim proved spare (trough 443.6 fr above the
                                               // delay floor at 384, zero flow-time shorts; the old 512 was sized
                                               // by a jitter model that skipped releases and faked a dryout --
