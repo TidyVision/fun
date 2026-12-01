@@ -56,7 +56,7 @@
 #include <cstdarg>
 #include <objbase.h>
 #include <avrt.h>
-#define TWS_VERSION "9.16.0"
+#define TWS_VERSION "9.17.0"
 #include <propsys.h>
 #include <propidl.h>
 #include <mmdeviceapi.h>
@@ -2054,10 +2054,11 @@ static void rearArmPair(RearPlace& st, float* outRL, float* outRR, float* outSL,
     rearArmRun(inS6, inS5, outSR, n, st.sideR, false);
 }
 static constexpr int   kCvcPreD    = 1024;
-static constexpr int   kCvcApLD[3] = { 223, 227, 251 };
-static constexpr int   kCvcApRD[3] = { 229, 233, 239 };
+static constexpr int   kCvcApLD[3] = { 173, 181, 207 };
+static constexpr int   kCvcApRD[3] = { 179, 187, 199 };
 static constexpr float kCvcApG[3]  = { 0.55f, -0.50f, 0.55f };
 static constexpr float kCvcRvbWet  = 0.320f;
+static constexpr float kCvcRvbHiG  = 0.75f;
 static_assert(kCvcPreD > 0 && (kCvcPreD & (kCvcPreD - 1)) == 0,
               "the center room predelay must be a power of two");
 static_assert(kCvcApLD[2] + 2 <= 256 && kCvcApRD[2] + 2 <= 256,
@@ -2069,7 +2070,7 @@ struct CenterVirtual {
     float apL[3][256] = {}, apR[3][256] = {};
     int   apLi[2][3] = {};
     float hz1 = 0.0f, hz2 = 0.0f;
-    float xhz[4] = {}, xlz[4] = {};
+    float hhz[4] = {}, xhz[4] = {}, xlz[4] = {};
 };
 static CenterVirtual g_cvc;
 static void centerVirtualFlushZ()
@@ -2082,6 +2083,7 @@ static void centerVirtualFlushZ()
     memset(g_cvc.apR, 0, sizeof(g_cvc.apR));
     memset(g_cvc.apLi, 0, sizeof(g_cvc.apLi));
     g_cvc.hz1 = 0.0f; g_cvc.hz2 = 0.0f;
+    memset(g_cvc.hhz, 0, sizeof(g_cvc.hhz));
     memset(g_cvc.xhz, 0, sizeof(g_cvc.xhz));
     memset(g_cvc.xlz, 0, sizeof(g_cvc.xlz));
 }
@@ -2099,6 +2101,11 @@ struct CvcXo {
     float lp0 = 1.0f, lp1 = 0.0f, lp2 = 0.0f, la1 = 0.0f, la2 = 0.0f;
 };
 static CvcXo g_cvxo;
+struct CvcWetHi {
+    float hb0 = 1.0f, hb1 = 0.0f, hb2 = 0.0f, ha1 = 0.0f, ha2 = 0.0f;
+    float lb0 = 1.0f, lb1 = 0.0f, lb2 = 0.0f, la1 = 0.0f, la2 = 0.0f;
+};
+static CvcWetHi g_cvch;
 static void centerVoicingInit()
 {
     struct Spec { int type; double f, q, g; };
@@ -2141,6 +2148,24 @@ static void centerVoicingInit()
         g_cvcw.ha2 = (float)(a2 / a0);
     }
     {
+        const double aw = kTwoPi * 1000.0 / (double)kSampleRate;
+        const double ca = cos(aw), sa = sin(aw), al = sa / (2.0 * 0.70710678118654752);
+        const double b0 =  (1.0 + ca) / 2.0, b1 = -(1.0 + ca), b2 =  (1.0 + ca) / 2.0;
+        const double a0 = 1.0 + al, a1 = -2.0 * ca, a2 = 1.0 - al;
+        g_cvch.hb0 = (float)(b0 / a0); g_cvch.hb1 = (float)(b1 / a0);
+        g_cvch.hb2 = (float)(b2 / a0); g_cvch.ha1 = (float)(a1 / a0);
+        g_cvch.ha2 = (float)(a2 / a0);
+    }
+    {
+        const double aw = kTwoPi * 7000.0 / (double)kSampleRate;
+        const double ca = cos(aw), sa = sin(aw), al = sa / (2.0 * 0.70710678118654752);
+        const double b0 = (1.0 - ca) / 2.0, b1 = (1.0 - ca), b2 = (1.0 - ca) / 2.0;
+        const double a0 = 1.0 + al, a1 = -2.0 * ca, a2 = 1.0 - al;
+        g_cvch.lb0 = (float)(b0 / a0); g_cvch.lb1 = (float)(b1 / a0);
+        g_cvch.lb2 = (float)(b2 / a0); g_cvch.la1 = (float)(a1 / a0);
+        g_cvch.la2 = (float)(a2 / a0);
+    }
+    {
         const double aw = kTwoPi * 96.0 / (double)kSampleRate;
         const double ca = cos(aw), sa = sin(aw), al = sa / (2.0 * 0.70710678118654752);
         const double hb0 =  (1.0 + ca) / 2.0, hb1 = -(1.0 + ca), hb2 =  (1.0 + ca) / 2.0;
@@ -2165,10 +2190,13 @@ static void centerVirtualInit()
          "                            crossover splits ch3 (the bass folds to BOTH mains in-phase, bass\n"
          "                            management, the way a real crossed center rides its sub) and the\n"
          "                            satellite above it IS the center: the voicing, the 0-degree image,\n"
-         "                            and its own room. The room: a 21.3 ms predelay, a 500 Hz low-pass\n"
-         "                            (real rooms re-radiate the low-mids; the air eats the HF), a 75 ms\n"
-         "                            ring, wet at -10 dB, mid identical / side opposite -- ONE speaker in\n"
-         "                            ONE nave. The comb filter is GONE: its notches never read as a room\n");
+         "                            and its own room. The room (v9.17.0 THE TWO-BAND NAVE): a 21.3 ms\n"
+         "                            predelay, a 65 ms ring, wet at -10 dB, mid identical / side opposite\n"
+         "                            -- and the tail speaks two bands: a 500 Hz low-pass (the dark hum of\n"
+         "                            the nave) PLUS a 1-7 kHz band at 0.75x (the clarity region, where\n"
+         "                            the ear makes the room audible; real tails fade up top first). ONE\n"
+         "                            speaker in ONE nave. The comb filter is GONE: its notches never\n"
+         "                            read as a room\n");
 }
 static inline float cvRun(const float x, CenterVirtual& cv, float& sOut)
 {
@@ -2194,15 +2222,24 @@ static inline float cvRun(const float x, CenterVirtual& cv, float& sOut)
     const float pre = cv.pd[cv.pidx];
     cv.pd[cv.pidx] = dry;
     cv.pidx = (cv.pidx + 1) & (kCvcPreD - 1);
-    // the dark nave: a 500 Hz low-pass on the tail -- real rooms
-    // re-radiate the low-mids, the air eats the HF first
+    // the nave speaks two bands (v9.17.0): a 500 Hz low-pass (the dark
+    // hum -- real rooms re-radiate the low-mids) PLUS a 1-7 kHz band
+    // (the clarity region, where the ear makes the room audible; the
+    // HF of a real tail fades first, hence the gentler 0.75x)
     const float h  = g_cvcw.hb0 * pre + cv.hz1;
     cv.hz1 = g_cvcw.hb1 * pre - g_cvcw.ha1 * h + cv.hz2;
     cv.hz2 = g_cvcw.hb2 * pre - g_cvcw.ha2 * h;
-    float aL = h;
+    float hiA = g_cvch.hb0 * pre + cv.hhz[0];
+    cv.hhz[0] = g_cvch.hb1 * pre - g_cvch.ha1 * hiA + cv.hhz[1];
+    cv.hhz[1] = g_cvch.hb2 * pre - g_cvch.ha2 * hiA;
+    const float hi = g_cvch.lb0 * hiA + cv.hhz[2];
+    cv.hhz[2] = g_cvch.lb1 * hiA - g_cvch.la1 * hi + cv.hhz[3];
+    cv.hhz[3] = g_cvch.lb2 * hiA - g_cvch.la2 * hi;
+    const float send = h + kCvcRvbHiG * hi;
+    float aL = send;
     for (int st = 0; st < 3; ++st)
         aL = rearApStage(aL, cv.apL[st], cv.apLi[0][st], kCvcApLD[st], kCvcApG[st]);
-    float aR = h;
+    float aR = send;
     for (int st = 0; st < 3; ++st)
         aR = rearApStage(aR, cv.apR[st], cv.apLi[1][st], kCvcApRD[st], kCvcApG[st]);
     const float wl = kCvcRvbWet * aL;
@@ -2767,7 +2804,7 @@ static void writeTemplate(const char* path) {
     FILE* f = fopen(path, "w");
     if (!f) return;
     fprintf(f,
-        "; twinspeak v9.16.0 config -- BIT-EXACT ASIO-strict engine: out1 = L/R + LFE fold,\n"
+        "; twinspeak v9.17.0 config -- BIT-EXACT ASIO-strict engine: out1 = L/R + LFE fold,\n"
         "; out2 = center ONLY, out3 = the rear pair ON ONE DEVICE + the v8.4.6 side\n"
         "; folds (ch5 onto the left output, ch6 onto the right; optional; an EMPTY\n"
         "; device keeps the rears silent), no resampler anywhere.\n"
@@ -2861,10 +2898,13 @@ static void writeTemplate(const char* path) {
         "; there; the total response stays flat). Above 96 Hz the\n"
         "; satellite is the real center: the 5-band on-axis voicing,\n"
         "; the 0-degree phantom (identical on FL/FR), and its own room\n"
-        "; -- a 21.3 ms predelay, a 500 Hz low-pass (real rooms\n"
-        "; re-radiate the low-mids; the air eats the HF), a 75 ms ring,\n"
-        "; wet at -10 dB, the mid identical on FL/FR and the side\n"
-        "; opposite, energy-balanced. The v9.14 comb filter is GONE:\n"
+        "; -- a 21.3 ms predelay, a 65 ms ring, wet at -10 dB, and a\n"
+        "; tail in TWO bands (v9.17.0): a 500 Hz low-pass (the dark\n"
+        "; hum of the nave) plus a 1-7 kHz band at 0.75x (the clarity\n"
+        "; region -- the room becomes audible where the ear listens;\n"
+        "; real tails fade up top first). The mid identical on FL/FR\n"
+        "; and the side opposite, energy-balanced. The v9.14 comb\n"
+        "; filter is GONE:\n"
         "; its notch pattern never read as a room. The leg3 center copy\n"
         "; (v9.12.0's 9.3%% ch3 on the rears) is GONE too -- it did\n"
         "; nothing audible, so the rears play the rears and nothing\n"
@@ -4954,8 +4994,8 @@ static void guiBuildPages(HWND w) {
          "empty leg2 = simulated center: mains must be a stereo pair (2.1 with the\n"
          "sub if you have one); the center is a real two-way speaker -- a 96 Hz\n"
          "crossover (bass to both mains in-phase), the voiced satellite at 0\n"
-         "degrees, and its own dark room: a 75 ms tail, 500 Hz LP, -10 dB wet,\n"
-         "that reads as its own speaker in its own nave.\n"
+         "degrees, and its own room: a 65 ms tail in two bands (500 Hz LP plus\n"
+         "1-7 kHz), -10 dB wet, that reads as its own speaker in its own nave.\n"
          "empty leg3 = simulated surround + rears: the rears fold through a flat\n"
          "all-pass decorrelator (no comb coloration),\n"
          "the surround with frequency-boosted L/R phase inversion, wider than L/R alone.", 7);
@@ -7309,15 +7349,16 @@ static int engineMain(const std::string& iniPath, bool fgForce,
              "                            and the content-chasing mask are GONE -- no comb, no masked frequencies;\n"
              "                            v9.16.0 THE REAL CENTER: a two-way center -- a 96 Hz Linkwitz-Riley\n"
              "                            crossover (the bass to both mains in-phase), the voiced satellite\n"
-             "                            at 0 degrees with its own dark room: 500 Hz LP, 75 ms, wet at -10\n"
-             "                            dB. The mid half is IDENTICAL\n"
+             "                            at 0 degrees with its own room: 65 ms, wet at -10 dB, and a tail in\n"
+             "                            TWO bands (v9.17.0) -- 500 Hz LP plus 1-7 kHz. The mid half is IDENTICAL\n"
              "                            on FL/FR (0 degrees) while the side half is added to FL and subtracted\n"
              "                            from FR, energy-balanced, so the two mains' tails are decorrelated --\n"
              "                            the ear hears ONE speaker in ONE nave, not a fused phantom)\n");
         tlog("[twinspeak] route out2     : TRUE CENTER voicing ON -- 5-band on-axis EQ (60 Hz +1, 450 Hz -1,\n"
              "                            low shelf 105 Hz -3, 3 kHz presence +2, 8 kHz shelf -4), then the\n"
              "                            CLEAN direct path -- purely the voicing EQ, nothing else; the church\n"
-             "                            lives entirely in the -10 dB dark tail (500 Hz LP), uncolored end to end\n");
+             "                            lives entirely in the -10 dB two-band tail (500 Hz LP + 1-7 kHz), uncolored\n"
+             "                            end to end\n");
     } else {
         tlog("[twinspeak] route out2     : L = R = %.2f*ch3(center) ONLY -- the mask isolates ch3 for this device alone\n"
                "[twinspeak] route out2     : (out2 is NOT a clone of the program audio) + %.0f Hz @ %.2f%% keep-alive\n",
