@@ -5031,10 +5031,8 @@ static void guiBuildPages(HWND w) {
     note(w, COLB_X, 336,
          "empty leg2 = simulated center: mains must be a stereo pair (2.1 with the\n"
          "sub if you have one); the center plays through the rears' clean\n"
-         "recipe (voicing EQ, clean dry path) plus a passive church reverb
-"
-         "(-17 dB, 400 Hz HP, 36 ms, 0.1 ms comb) that reads as its own
-"
+         "recipe (voicing EQ, clean dry path) plus a passive church reverb\n"
+         "(-17 dB, 400 Hz HP, 36 ms, 0.1 ms comb) that reads as its own\n"
          "speaker in its own nave.\n"
          "empty leg3 = simulated surround + rears: the rears fold through a flat\n"
          "all-pass decorrelator (no comb coloration),\n"
@@ -7407,8 +7405,8 @@ static int engineMain(const std::string& iniPath, bool fgForce,
              "                            the ear hears ONE speaker in ONE nave, not a fused phantom)\n");
         tlog("[twinspeak] route out2     : TRUE CENTER voicing ON -- 5-band on-axis EQ (60 Hz +1, 450 Hz -1,\n"
              "                            low shelf 105 Hz -3, 3 kHz presence +2, 8 kHz shelf -4), then the\n"
-             "                            CLEAN direct path -- purely the voicing EQ, nothing else; the church
-lives entirely in the -17 dB comb-colored tail, uncolored end to end\n");
+             "                            CLEAN direct path -- purely the voicing EQ, nothing else; the church\n"
+             "lives entirely in the -17 dB comb-colored tail, uncolored end to end\n");
     } else {
         tlog("[twinspeak] route out2     : L = R = %.2f*ch3(center) ONLY -- the mask isolates ch3 for this device alone\n"
                "[twinspeak] route out2     : (out2 is NOT a clone of the program audio) + %.0f Hz @ %.2f%% keep-alive\n",
