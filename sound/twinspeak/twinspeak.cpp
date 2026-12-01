@@ -56,7 +56,7 @@
 #include <cstdarg>
 #include <objbase.h>
 #include <avrt.h>
-#define TWS_VERSION "9.11.0"
+#define TWS_VERSION "9.12.0"
 #include <propsys.h>
 #include <propidl.h>
 #include <mmdeviceapi.h>
@@ -2107,37 +2107,12 @@ static void rearArmPair(RearPlace& st, float* outRL, float* outRR, float* outSL,
     rearArmRun(inS5, inS6, outSL, n, st.sideL, false);
     rearArmRun(inS6, inS5, outSR, n, st.sideR, false);
 }
-static constexpr float  kCvcXtcMs   = 0.26f;
-static constexpr int    kCvcXtcInt  = 12;
-static constexpr float  kCvcXtcFrac = 0.48f;
-static constexpr float  kCvcXtcA    = 0.70f;
-static constexpr double kCvcHpHz    = 700.0;
-static constexpr int    kCvcHrTapK[4] = { 0, 6, 17, 30 };
-static constexpr float  kCvcHrTapG[4] = { 1.0f, 0.30f, -0.22f, 0.10f };
-static_assert(kCvcXtcInt + 2 <= 16, "the XTC line must hold both taps");
-static_assert(kCvcHrTapK[3] + 1 <= 32, "the HRTF line must hold the longest tap");
-static constexpr float  kCvcShufG  = 0.85f;
-static constexpr float  kCvcMaskSm = 0.0005f;
-static constexpr double kCvcMaskLo = 0.25;
-static constexpr double kCvcMaskHi = 0.65;
-static constexpr int    kCvcEstLags[4] = { 12, 13, 24, 25 };
-static constexpr size_t kCvcMinFrames = 4096;
 static constexpr int   kCvcRoomD1 = 182;
 static constexpr int   kCvcRoomD2 = 360;
 static constexpr float kCvcRoomG1 = 0.15f;
 static constexpr float kCvcRoomG2 = 0.09f;
 static_assert(kCvcRoomD2 + 2 <= 512, "the center room line must hold both taps");
 struct CenterVirtual {
-    float hpB0 = 1.0f, hpB1 = 0.0f, hpB2 = 0.0f, hpA1 = 0.0f, hpA2 = 0.0f;
-    float hpZ1 = 0.0f, hpZ2 = 0.0f;
-    float xdl[16] = {};
-    int   xidx = 0;
-    float hline[32] = {};
-    float hg[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
-    int   hidx = 0;
-    float brng[32] = {};
-    float xrng[16] = {};
-    int   bidx = 0, xidx2 = 0;
     float rline[512] = {};
     int   ridx = 0;
     float rz1[2] = {}, rz2[2] = {};
@@ -2146,146 +2121,12 @@ struct CenterVirtual {
 static CenterVirtual g_cvc;
 static void centerVirtualFlushZ()
 {
-    g_cvc.hpZ1 = 0.0f; g_cvc.hpZ2 = 0.0f;
-    memset(g_cvc.xdl, 0, sizeof(g_cvc.xdl));
-    memset(g_cvc.hline, 0, sizeof(g_cvc.hline));
-    g_cvc.xidx = 0;
-    g_cvc.hidx = 0;
-    memset(g_cvc.brng, 0, sizeof(g_cvc.brng));
-    memset(g_cvc.xrng, 0, sizeof(g_cvc.xrng));
-    g_cvc.bidx = 0;
-    g_cvc.xidx2 = 0;
     memset(g_cvc.rline, 0, sizeof(g_cvc.rline));
     g_cvc.ridx = 0;
     g_cvc.rz1[0] = 0.0f; g_cvc.rz1[1] = 0.0f;
     g_cvc.rz2[0] = 0.0f; g_cvc.rz2[1] = 0.0f;
     memset(g_cvc.vz1, 0, sizeof(g_cvc.vz1));
     memset(g_cvc.vz2, 0, sizeof(g_cvc.vz2));
-}
-static float              g_cvcMask = 1.0f;
-static std::atomic<float> g_cvcMaskTarget{1.0f};
-static constexpr size_t kCvcRingFrames = 16384;
-static constexpr size_t kCvcRingMask   = kCvcRingFrames - 1;
-static std::vector<float> g_cvcRing;
-static std::atomic<size_t> g_cvcHead{0};
-static std::atomic<size_t> g_cvcTail{0};
-static constexpr int kCvcMaxWorkers = 512;
-static std::vector<float> g_cvcWin;
-static int                g_cvcWinN = 0;
-static HANDLE             g_cvcPool[kCvcMaxWorkers] = {};
-static int                g_cvcWorkers = 0;
-static CRITICAL_SECTION   g_cvcPoolCS;
-static CONDITION_VARIABLE g_cvcWorkCv;
-static CONDITION_VARIABLE g_cvcDoneCv;
-static int                g_cvcGen = 0;
-static int                g_cvcSeen[kCvcMaxWorkers] = {};
-static HANDLE             g_cvcThread = nullptr;
-static std::atomic<bool>  g_cvcRun{false};
-struct CvcPart {
-    double dot[4] = {};
-    double e0[4]  = {};
-    double eL[4]  = {};
-};
-static CvcPart g_cvcParts[kCvcMaxWorkers] = {};
-static void cvcPartial(const float* w, const int n, const int a, const int b, CvcPart& part)
-{
-    for (int k = 0; k < 4; ++k) {
-        const int L = kCvcEstLags[k];
-        double dot = 0.0, e0 = 0.0, eL = 0.0;
-        const int lim = (b < n ? b : n);
-        for (int i = a; i < lim; ++i) {
-            if (i + L >= n) break;
-            const double xi = (double)w[i], xj = (double)w[i + L];
-            dot += xi * xj;
-            e0  += xi * xi;
-            eL  += xj * xj;
-        }
-        part.dot[k] = dot;
-        part.e0[k]  = e0;
-        part.eL[k]  = eL;
-    }
-}
-static DWORD WINAPI cvcWorkerThread(LPVOID p)
-{
-    const int me = (int)(INT_PTR)p;
-    cpuPinThreadToLp(g_cpu.lpPinnable - 1 - me);
-    while (g_cvcRun.load(std::memory_order_acquire)) {
-        EnterCriticalSection(&g_cvcPoolCS);
-        while (g_cvcRun.load(std::memory_order_acquire) && g_cvcSeen[me] == g_cvcGen)
-            SleepConditionVariableCS(&g_cvcWorkCv, &g_cvcPoolCS, 250);
-        const int gen = g_cvcGen;
-        LeaveCriticalSection(&g_cvcPoolCS);
-        if (!g_cvcRun.load(std::memory_order_acquire) || gen == g_cvcSeen[me]) continue;
-        const int n = g_cvcWinN;
-        const int chunk = (n + g_cvcWorkers - 1) / g_cvcWorkers;
-        int b = (me + 1) * chunk;
-        if (b > n) b = n;
-        CvcPart part;
-        cvcPartial(g_cvcWin.data(), n, me * chunk, b, part);
-        EnterCriticalSection(&g_cvcPoolCS);
-        g_cvcParts[me] = part;
-        g_cvcSeen[me] = gen;
-        LeaveCriticalSection(&g_cvcPoolCS);
-        WakeConditionVariable(&g_cvcDoneCv);
-    }
-    return 0;
-}
-static DWORD WINAPI cvcEstimatorThread(LPVOID)
-{
-    cpuPinThreadToLp(g_cpu.lpPinnable - 1);
-    while (g_cvcRun.load(std::memory_order_acquire)) {
-        Sleep(100);
-        if (!g_cvcRun.load(std::memory_order_acquire)) break;
-        const size_t head = g_cvcHead.load(std::memory_order_acquire);
-        const size_t tail = g_cvcTail.load(std::memory_order_acquire);
-        const size_t avail = (head + kCvcRingFrames - tail) & kCvcRingMask;
-        if (avail < kCvcMinFrames) continue;
-        const size_t n = avail;
-        for (size_t i = 0; i < n; ++i)
-            g_cvcWin[i] = g_cvcRing[(tail + i) & kCvcRingMask];
-        g_cvcTail.store(head, std::memory_order_release);
-        g_cvcWinN = (int)n;
-        EnterCriticalSection(&g_cvcPoolCS);
-        ++g_cvcGen;
-        WakeAllConditionVariable(&g_cvcWorkCv);
-        LeaveCriticalSection(&g_cvcPoolCS);
-        {
-            const int chunk = (g_cvcWinN + g_cvcWorkers - 1) / g_cvcWorkers;
-            int b = chunk; if (b > g_cvcWinN) b = g_cvcWinN;
-            cvcPartial(g_cvcWin.data(), g_cvcWinN, 0, b, g_cvcParts[0]);
-            EnterCriticalSection(&g_cvcPoolCS);
-            g_cvcSeen[0] = g_cvcGen;
-            LeaveCriticalSection(&g_cvcPoolCS);
-            WakeConditionVariable(&g_cvcDoneCv);
-        }
-        EnterCriticalSection(&g_cvcPoolCS);
-        while (g_cvcRun.load(std::memory_order_acquire)) {
-            bool all = true;
-            for (int i = 0; i < g_cvcWorkers; ++i)
-                if (g_cvcSeen[i] != g_cvcGen) { all = false; break; }
-            if (all) break;
-            SleepConditionVariableCS(&g_cvcDoneCv, &g_cvcPoolCS, 250);
-        }
-        if (g_cvcRun.load(std::memory_order_acquire)) {
-            double combVis = 0.0;
-            for (int k = 0; k < 4; ++k) {
-                double dot = 0.0, e0 = 0.0, eL = 0.0;
-                for (int m = 0; m < g_cvcWorkers; ++m) {
-                    dot += g_cvcParts[m].dot[k];
-                    e0  += g_cvcParts[m].e0[k];
-                    eL  += g_cvcParts[m].eL[k];
-                }
-                const double r = fabs(dot) / sqrt(e0 * eL + 1e-30);
-                if (r > combVis) combVis = r;
-            }
-            double blend = (combVis - kCvcMaskLo) / (kCvcMaskHi - kCvcMaskLo);
-            if (blend < 0.0) blend = 0.0;
-            if (blend > 1.0) blend = 1.0;
-            g_cvcMaskTarget.store((float)(1.0 - 0.5 * blend), std::memory_order_release);
-        }
-        LeaveCriticalSection(&g_cvcPoolCS);
-    }
-    return 0;
 }
 struct CvcVoice {
     float b0[5] = {1,1,1,1,1}, b1[5] = {0,0,0,0,0}, b2[5] = {0,0,0,0,0};
@@ -2328,108 +2169,18 @@ static void centerVoicingInit()
 static void centerVirtualInit()
 {
     centerVoicingInit();
-    float sum = 0.0f;
-    for (int i = 0; i < 4; ++i) sum += kCvcHrTapG[i];
-    for (int i = 0; i < 4; ++i) g_cvc.hg[i] = kCvcHrTapG[i] / sum;
-    const double w0  = kTwoPi * kCvcHpHz / (double)kSampleRate;
-    const double cw  = cos(w0), sw = sin(w0);
-    const double al  = sw / (2.0 * 0.70710678118654752);
-    const double b0  =  (1.0 + cw) / 2.0, b1 = -(1.0 + cw), b2 = (1.0 + cw) / 2.0;
-    const double a0  = 1.0 + al, a1 = -2.0 * cw, a2 = 1.0 - al;
-    g_cvc.hpB0 = (float)(b0 / a0); g_cvc.hpB1 = (float)(b1 / a0);
-    g_cvc.hpB2 = (float)(b2 / a0); g_cvc.hpA1 = (float)(a1 / a0);
-    g_cvc.hpA2 = (float)(a2 / a0);
-    if (g_cvcRun.exchange(true)) return;
-    InitializeCriticalSection(&g_cvcPoolCS);
-    InitializeConditionVariable(&g_cvcWorkCv);
-    InitializeConditionVariable(&g_cvcDoneCv);
-    cpuTopoProbe();
-    int cores = g_cpu.lpTotal;
-    if (cores < 1) cores = 1;
-    if (cores > kCvcMaxWorkers) cores = kCvcMaxWorkers;
-    g_cvcWorkers = cores;
-    g_cvcRing.assign(kCvcRingFrames, 0.0f);
-    g_cvcWin.assign(kCvcRingFrames, 0.0f);
-    g_cvcHead.store(0, std::memory_order_relaxed);
-    g_cvcTail.store(0, std::memory_order_relaxed);
-    g_cvcGen = 0;
-    g_cvcWinN = 0;
-    for (int i = 0; i < kCvcMaxWorkers; ++i) g_cvcSeen[i] = 0;
-    for (int i = 1; i < g_cvcWorkers; ++i) {
-        g_cvcPool[i] = CreateThread(nullptr, 0, cvcWorkerThread, (LPVOID)(INT_PTR)i, 0, nullptr);
-        if (!g_cvcPool[i]) {
-            tlog("[twinspeak] center        : pool thread %d could not start -- trimming to %d threads\n",
-                 i, i);
-            g_cvcWorkers = i;
-            break;
-        }
-    }
-    g_cvcThread = CreateThread(nullptr, 0, cvcEstimatorThread, nullptr, 0, nullptr);
-    if (g_cvcThread)
-        tlog("[twinspeak] center        : the mask estimator is up (%d threads, one per logical processor across %d group%s)\n",
-             g_cvcWorkers, g_cpu.groups, g_cpu.groups == 1 ? "" : "s");
-    else
-        tlog("[twinspeak] center        : the mask estimator's coordinator could not start -- the pool idles\n");
+    centerVirtualFlushZ();
+    tlog("[twinspeak] center        : uncolored virtual center (v9.12.0) -- the rears' recipe: 5-band voicing,\n"
+         "                            clean direct path, sparse air-LP'd reflection tail; the v9.1.1 XTC/HRTF\n"
+         "                            combs and the mask estimator's thread pool are gone entirely\n");
 }
-static void centerVirtualShutdown()
-{
-    if (!g_cvcRun.exchange(false)) return;
-    if (g_cvcThread) {
-        WaitForSingleObject(g_cvcThread, 2000);
-        CloseHandle(g_cvcThread);
-        g_cvcThread = nullptr;
-    }
-    WakeAllConditionVariable(&g_cvcWorkCv);
-    for (int i = 1; i < kCvcMaxWorkers; ++i) {
-        if (g_cvcPool[i]) {
-            WaitForSingleObject(g_cvcPool[i], 2000);
-            CloseHandle(g_cvcPool[i]);
-            g_cvcPool[i] = nullptr;
-        }
-    }
-    DeleteCriticalSection(&g_cvcPoolCS);
-    g_cvcRing.clear();
-    g_cvcRing.shrink_to_fit();
-    g_cvcWin.clear();
-    g_cvcWin.shrink_to_fit();
-    g_cvcWinN = 0;
-}
-static inline float cvRun(const float x, CenterVirtual& cv, float& mask)
+static inline float cvRun(const float x, CenterVirtual& cv)
 {
     const float ev = rearArmChain(x, g_cvq.b0, g_cvq.b1, g_cvq.b2, g_cvq.a1, g_cvq.a2, cv.vz1, cv.vz2, 5);
-    const int   i12 = (cv.xidx + 16 - kCvcXtcInt) & 15;
-    const int   i13 = (cv.xidx + 16 - kCvcXtcInt - 1) & 15;
-    const float d   = (1.0f - kCvcXtcFrac) * cv.xdl[i12] + kCvcXtcFrac * cv.xdl[i13];
-    cv.xdl[cv.xidx] = ev;
-    if (++cv.xidx >= 16) cv.xidx = 0;
-    const float dh  = cv.hpB0 * d + cv.hpZ1;
-    cv.hpZ1 = cv.hpB1 * d - cv.hpA1 * dh + cv.hpZ2;
-    cv.hpZ2 = cv.hpB2 * d - cv.hpA2 * dh;
-    const float y   = ev - kCvcXtcA * dh;
-    cv.hline[cv.hidx] = y;
-    const int iA = (cv.hidx + 32 - kCvcHrTapK[1]) & 31;
-    const int iB = (cv.hidx + 32 - kCvcHrTapK[2]) & 31;
-    const int iC = (cv.hidx + 32 - kCvcHrTapK[3]) & 31;
-    const float zA = cv.hg[0] * y + cv.hg[1] * cv.hline[iA]
-                   + cv.hg[2] * cv.hline[iB] + cv.hg[3] * cv.hline[iC];
-    if (++cv.hidx >= 32) cv.hidx = 0;
-    const int   xi12 = (cv.xidx2 + 16 - kCvcXtcInt) & 15;
-    const int   xi13 = (cv.xidx2 + 16 - kCvcXtcInt - 1) & 15;
-    const float xd   = (1.0f - kCvcXtcFrac) * cv.xrng[xi12] + kCvcXtcFrac * cv.xrng[xi13];
-    cv.xrng[cv.xidx2] = ev;
-    if (++cv.xidx2 >= 16) cv.xidx2 = 0;
-    const int   yi24 = (cv.bidx + 32 - kCvcXtcInt * 2) & 31;
-    const int   yi25 = (cv.bidx + 32 - kCvcXtcInt * 2 - 1) & 31;
-    const float yd   = (1.0f - kCvcXtcFrac) * cv.brng[yi24] + kCvcXtcFrac * cv.brng[yi25];
-    const float zB   = kCvcShufG * yd + ev - xd;
-    cv.brng[cv.bidx] = zB;
-    if (++cv.bidx >= 32) cv.bidx = 0;
-    mask += kCvcMaskSm * (g_cvcMaskTarget.load(std::memory_order_relaxed) - mask);
-    const float vc = mask * zA + (1.0f - mask) * zB;
     const int   ri  = cv.ridx;
     const float t1  = cv.rline[(ri + 512 - kCvcRoomD1) & 511];
     const float t2  = cv.rline[(ri + 512 - kCvcRoomD2) & 511];
-    cv.rline[ri] = vc;
+    cv.rline[ri] = ev;
     cv.ridx = (ri + 1) & 511;
     const float l1 = g_rpc.a10 * t1 + cv.rz1[0];
     cv.rz1[0] = g_rpc.a11 * t1 - g_rpc.a1a1 * l1 + cv.rz2[0];
@@ -2437,19 +2188,11 @@ static inline float cvRun(const float x, CenterVirtual& cv, float& mask)
     const float l2 = g_rpc.a20 * t2 + cv.rz1[1];
     cv.rz1[1] = g_rpc.a21 * t2 - g_rpc.a2a1 * l2 + cv.rz2[1];
     cv.rz2[1] = g_rpc.a22 * t2 - g_rpc.a2a2 * l2;
-    return vc + kCvcRoomG1 * l1 + kCvcRoomG2 * l2;
+    return ev + kCvcRoomG1 * l1 + kCvcRoomG2 * l2;
 }
 static inline float centerVirtualRun(const float x)
 {
-    {
-        const size_t h = g_cvcHead.load(std::memory_order_relaxed);
-        g_cvcRing[h] = x;
-        const size_t nh = (h + 1) & kCvcRingMask;
-        const size_t t = g_cvcTail.load(std::memory_order_acquire);
-        if (nh == t) g_cvcTail.store((t + 1) & kCvcRingMask, std::memory_order_release);
-        g_cvcHead.store(nh, std::memory_order_release);
-    }
-    return cvRun(x, g_cvc, g_cvcMask);
+    return cvRun(x, g_cvc);
 }
 static constexpr size_t kMixCrewMinFrames = 64;
 static constexpr int    kMixLanes         = 5;
@@ -2464,7 +2207,6 @@ struct MixJob {
     float rdBufL[2][256] = {}, rdBufR[2][256] = {};
     int   rdIdx = 0;
     CenterVirtual cvc;
-    float mask = 1.0f;
     bool  rplaceOn = false;
     float gRL = 0.0f, gRR = 0.0f, gSL = 0.0f, gSR = 0.0f;
     RearPlace rp;
@@ -2478,7 +2220,6 @@ struct alignas(64) MixLaneOut {
     int   rdIdx = 0;
     CenterVirtual cvc;
     float term2[kScratchFrames] = {};
-    float mask = 1.0f;
     RearPlace rp;
     std::atomic<long> landed{0};
 };
@@ -2501,18 +2242,15 @@ static void mixCrewLane(const MixJob& j, const int lane, MixLaneOut& out)
     memcpy(out.rdBufR, j.rdBufR, sizeof(out.rdBufR));
     out.rdIdx = j.rdIdx;
     out.cvc   = j.cvc;
-    out.mask  = j.mask;
     out.rp    = j.rp;
     const size_t n = j.n;
     const float* sc = j.sc;
     if (lane == 0) {
         if (j.centerFold && j.cLive) {
             CenterVirtual cv = out.cvc;
-            float m = out.mask;
             for (size_t i = 0; i < n; ++i)
-                out.term[i] = cvRun(sc[i * kInCh + 2], cv, m);
+                out.term[i] = cvRun(sc[i * kInCh + 2], cv);
             out.cvc = cv;
-            out.mask = m;
         }
     } else if (lane == 1) {
         for (size_t i = 0; i < n; ++i)
@@ -2738,7 +2476,6 @@ static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
     memcpy(j.rdBufR, g_rdecR.buf, sizeof(j.rdBufR));
     j.rdIdx = (g_rdecL.idx[1] << 7) | g_rdecL.idx[0];
     j.cvc = g_cvc;
-    j.mask = g_cvcMask;
     j.rplaceOn = g_rplaceOn;
     j.gRL = gRL;  j.gRR = gRR;  j.gSL = gSL;  j.gSR = gSR;
     j.rp = g_rplaceFold;
@@ -2755,17 +2492,6 @@ static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
         g_mixSeq.store(tag * 2, std::memory_order_release);
         ++g_mixCrewRounds;
         if (g_pWakeByAddressAll) g_pWakeByAddressAll((PVOID)&g_mixSeq);
-    }
-    if (g_centerFold && cLive) {
-        for (size_t i = 0; i < n; ++i) {
-            const float x = sc[i * kInCh + 2];
-            const size_t h = g_cvcHead.load(std::memory_order_relaxed);
-            g_cvcRing[h] = x;
-            const size_t nh = (h + 1) & kCvcRingMask;
-            const size_t t = g_cvcTail.load(std::memory_order_acquire);
-            if (nh == t) g_cvcTail.store((t + 1) & kCvcRingMask, std::memory_order_release);
-            g_cvcHead.store(nh, std::memory_order_release);
-        }
     }
     mixCrewLane(j, 0, g_mixSelf[0]);
     ++g_mixCrewAssists;
@@ -2840,7 +2566,6 @@ static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
     g_rdecR.idx[0] = L7r->rdIdx & 127;
     g_rdecR.idx[1] = L7r->rdIdx >> 7;
     g_cvc = Lc->cvc;
-    g_cvcMask = Lc->mask;
     if (j.rplaceOn) {
         g_rplaceFold.sideL = L5->rp.sideL;
         g_rplaceFold.sideR = L6->rp.sideR;
@@ -2848,6 +2573,7 @@ static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
         g_rplaceFold.rearR = L7r->rp.rearR;
     }
 }
+static constexpr float kCtrLeg3 = 0.093f;
 static void mixBlock(int idx, const float* sc, float* chunk, size_t n) {
     if (idx == 0) {
         const float gL = g_cfg.gainL, gR = g_cfg.gainR, gLfe = g_cfg.gainLfe;
@@ -2935,8 +2661,9 @@ static void mixBlock(int idx, const float* sc, float* chunk, size_t n) {
                         g_rpNinRL, g_rpNinRR, g_rpNinS5, g_rpNinS6, n);
             for (size_t i = 0; i < n; ++i) {
                 const float* f = sc + i * kInCh;
-                chunk[i * 2 + 0] = g_rpNoutRL[i] + g_rpNoutSL[i];
-                chunk[i * 2 + 1] = g_rpNoutRR[i] + g_rpNoutSR[i];
+                const float csp = kCtrLeg3 * f[2];
+                chunk[i * 2 + 0] = g_rpNoutRL[i] + g_rpNoutSL[i] + csp;
+                chunk[i * 2 + 1] = g_rpNoutRR[i] + g_rpNoutSR[i] + csp;
                 if (gLfe4 != 0.0f) {
                     const float lfe = gLfe4 * lfePsyRun(2, f[3]);
                     chunk[i * 2 + 0] += lfe;
@@ -2946,8 +2673,9 @@ static void mixBlock(int idx, const float* sc, float* chunk, size_t n) {
         } else {
             for (size_t i = 0; i < n; ++i) {
                 const float* f = sc + i * kInCh;
-                chunk[i * 2 + 0] = gRL * f[kRearLCh] + kSurroundSplit * gRL * f[kSideLCh];
-                chunk[i * 2 + 1] = gRR * f[kRearRCh] + kSurroundSplit * gRR * f[kSideRCh];
+                const float csp = kCtrLeg3 * f[2];
+                chunk[i * 2 + 0] = gRL * f[kRearLCh] + kSurroundSplit * gRL * f[kSideLCh] + csp;
+                chunk[i * 2 + 1] = gRR * f[kRearRCh] + kSurroundSplit * gRR * f[kSideRCh] + csp;
                 if (gLfe4 != 0.0f) {
                     const float lfe = gLfe4 * lfePsyRun(2, f[3]);
                     chunk[i * 2 + 0] += lfe;
@@ -3045,7 +2773,7 @@ static void writeTemplate(const char* path) {
     FILE* f = fopen(path, "w");
     if (!f) return;
     fprintf(f,
-        "; twinspeak v9.11.0 config -- BIT-EXACT ASIO-strict engine: out1 = L/R + LFE fold,\n"
+        "; twinspeak v9.12.0 config -- BIT-EXACT ASIO-strict engine: out1 = L/R + LFE fold,\n"
         "; out2 = center ONLY, out3 = the rear pair ON ONE DEVICE + the v8.4.6 side\n"
         "; folds (ch5 onto the left output, ch6 onto the right; optional; an EMPTY\n"
         "; device keeps the rears silent), no resampler anywhere.\n"
@@ -3103,9 +2831,9 @@ static void writeTemplate(const char* path) {
         "; side's rears, lane 4 the far side's, with the per-side state riding\n"
         "; the job snapshot so sequential and parallel paths stay bit-identical.\n"
         "; v9.1.1: an EMPTY center device folds ch3 onto the mains through a\n"
-        "; virtual 0-degree center -- crosstalk cancellation + an HRTF\n"
-        "; convolution (the phantom's acoustic comb is pre-notched and the\n"
-        "; image externalizes).\n"
+        "; virtual 0-degree center -- the rears' recipe (v9.12.0): the\n"
+        "; voicing EQ + a clean direct path + the air-LP'd reflection tail\n"
+        "; (no comb, no coloration).\n"
         "; v9.10.0 TRUE CENTER: output_device2 naming the SAME device as\n"
         "; output_device1 also folds (one endpoint, no second stream),\n"
         "; and the fold gained a median-plane early-reflection tail --\n"
@@ -3115,19 +2843,25 @@ static void writeTemplate(const char* path) {
         "; 0-degree source; the reflection pair is IDENTICAL on FL and FR,\n"
         "; so the image stays put while gaining the room density a real\n"
         "; center speaker would give you.\n"
-        "; v9.11.0 THE DIALS + CENTER PARITY: the GUI's GAIN page swaps\n"
-        "; the eight edit boxes for rotary dials that commit LIVE -- the\n"
-        "; mix loop reads the gains every block, so a dial moves the\n"
-        "; running sound with no restart; APPLY + RESTART only writes the\n"
-        "; ini. The dials span 0 to 2.00 in 0.01 steps (drag vertically,\n"
-        "; arrow keys, mouse wheel). The virtual center also gained the\n"
-        "; layer it lacked against the rears: a hardcoded 5-band on-axis\n"
+        "; v9.11.0 THE DIALS: the GUI's GAIN page swaps the eight edit\n"
+        "; boxes for rotary dials that commit LIVE -- the mix loop reads\n"
+        "; the gains every block, so a dial moves the running sound with\n"
+        "; no restart; APPLY + RESTART only writes the ini. The dials\n"
+        "; span 0 to 2.00 in 0.01 steps (drag vertically, arrow keys,\n"
+        "; mouse wheel).\n"
+        "; v9.12.0 DE-COLORED CENTER + THE REAR COPY: the virtual center\n"
+        "; is rebuilt on the rears' exact recipe -- the 5-band on-axis\n"
         "; voicing (60 Hz +1, 450 Hz -1, low shelf 105 Hz -3, 3 kHz\n"
-        "; presence +2, high shelf 8 kHz -4) ahead of the XTC + HRTF\n"
-        "; chain, the rears' pinna/shoulder EQ pattern. The direct path\n"
-        "; stays CLEAN like the rears' -- the air low-pass rides only the\n"
-        "; reflection taps -- so the center is voiced, distanced and\n"
-        "; room-ified on the same physics as the rears.\n"
+        "; presence +2, high shelf 8 kHz -4), a CLEAN direct path and\n"
+        "; the sparse air-LP'd reflection tail. The crosstalk\n"
+        "; cancellation, the HRTF convolution and the content-chasing\n"
+        "; mask are GONE -- nothing that combs the timbre remains, so no\n"
+        "; frequency sits masked the way the XTC's notches used to.\n"
+        "; leg3 also carries a clean 9.3% copy of ch3 (center),\n"
+        "; identical on both rears: a phantom image behind the seat\n"
+        "; that keeps the separate-speaker spatial feel while the\n"
+        "; front image stays uncolored. The window also grew 96 px\n"
+        "; taller; only the body stretched, the chrome kept its offsets.\n"
         "\n"
         "; ALIGNMENT DELAY (v6.1): delay1_ms / delay2_ms push ONE leg's output\n"
         "; later by whole milliseconds -- a BIT-EXACT ring delay: the leg's ring\n"
@@ -4258,17 +3992,17 @@ static const char* kTabNames[3] = {
 static UINT g_dpi96 = 96;
 static int  S(int v)          { return MulDiv(v, (int)g_dpi96, 96); }
 static float Sf(float v)      { return v * (float)g_dpi96 / 96.0f; }
-static int KCLI_W     = 880, KCLI_H      = 542;
-static int KPANEL_T   = 66,  KPANEL_B    = 402;
-static int KLOG_BOTTOM= 516;
+static int KCLI_W     = 880, KCLI_H      = 638;
+static int KPANEL_T   = 66,  KPANEL_B    = 498;
+static int KLOG_BOTTOM= 612;
 static int kTabW[3]   = { 283, 283, 283 };
 static int kTabGap    = 4, KSTRIP_PAD = 5, KSTRIP_FACE_Y = 6;
 static void guiApplyDpi() {
     KCLI_W     = S(880);
-    KCLI_H     = S(542);
+    KCLI_H     = S(638);
     KPANEL_T   = S(66);
-    KPANEL_B   = S(402);
-    KLOG_BOTTOM= S(516);
+    KPANEL_B   = S(498);
+    KLOG_BOTTOM= S(612);
     kTabW[0] = kTabW[1] = kTabW[2] = S(283);
     kTabGap     = S(4);
     KSTRIP_PAD  = S(5);
@@ -4631,13 +4365,17 @@ static void dialPaint(HWND h) {
     HDC dc = BeginPaint(h, &ps);
     RECT rc;
     GetClientRect(h, &rc);
-    FillRect(dc, &rc, g_brPanel);
+    const int w0 = rc.right - rc.left, h0 = rc.bottom - rc.top;
+    if (w0 <= 0 || h0 <= 0) { EndPaint(h, &ps); return; }
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bm = CreateCompatibleBitmap(dc, w0, h0);
+    HBITMAP ob = (HBITMAP)SelectObject(mem, bm);
+    FillRect(mem, &rc, g_brPanel);
     const Dial& d = g_dial[h];
     const float t  = (float)d.pos / 200.0f;
-    const int   w0 = rc.right - rc.left, h0 = rc.bottom - rc.top;
     const float cx = w0 * 0.5f, cy = h0 * 0.5f;
     const float rad = (w0 < h0 ? w0 : h0) * 0.5f - 3.0f;
-    Gdiplus::Graphics g(dc);
+    Gdiplus::Graphics g(mem);
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
     const float a0 = 135.0f, a1 = 405.0f;
     {
@@ -4672,6 +4410,10 @@ static void dialPaint(HWND h) {
         fp.SetDashStyle(Gdiplus::DashStyleDash);
         g.DrawRectangle(&fp, Gdiplus::Rect(1, 1, w0 - 2, h0 - 2));
     }
+    BitBlt(dc, 0, 0, w0, h0, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, ob);
+    DeleteObject(bm);
+    DeleteDC(mem);
     EndPaint(h, &ps);
 }
 static void dialUpdateFromY(HWND h, Dial& d, LPARAM lp) {
@@ -5134,7 +4876,7 @@ static void guiLogSink(const char* s) {
 }
 static void guiSetStatus(HWND w, const char* s) {
     SetDlgItemTextA(g_hwnd ? g_hwnd : w, IDC_STATUS, s);
-    const RECT sr = { S(14), S(458), S(866), S(512) };
+    const RECT sr = { S(14), S(554), S(866), S(608) };
     InvalidateRect(g_hwnd ? g_hwnd : w, &sr, FALSE);
 }
 static DWORD WINAPI guiEngineThread(LPVOID) {
@@ -5234,10 +4976,11 @@ static void guiBuildPages(HWND w) {
     tglRow(w, COLB_X, 308, "launch at Windows startup", IDC_TGL_STARTUP, startupEnabled());
     note(w, COLB_X, 336,
          "empty leg2 = simulated center: mains must be a stereo pair (2.1 with the\n"
-         "sub if you have one); the center plays via HRTF + XTC.\n"
+         "sub if you have one); the center plays through the rears' clean\n"
+         "recipe (voicing EQ + air-LP'd tail, no comb coloration).\n"
          "empty leg3 = simulated surround + rears: the rears fold through a flat\n"
          "all-pass decorrelator (no comb coloration),\n"
-         "the surround with frequency-boosted L/R phase inversion, wider than L/R alone.", 4);
+         "the surround with frequency-boosted L/R phase inversion, wider than L/R alone.", 6);
     g_tab = 1;
     header(w, COLA_X, KHDR_Y, "TIMING");
     {
@@ -5695,17 +5438,17 @@ static void guiMakeTabStrip(HWND w) {
     tsTrackChild(ts, KSTRIP_X, KSTRIP_Y, KSTRIP_W, KSTRIP_H);
 }
 static void guiBuildControls(HWND w) {
-    mkBtn(w, IDC_START, 14, 414, 140, 36, "");
-    mkBtn(w, IDC_APPLY, 162, 414, 150, 36, "APPLY + RESTART");
-    mkBtn(w, IDC_SAVE, 320, 414, 120, 36, "SAVE INI");
-    mkBtn(w, IDC_TICK, 448, 414, 150, 36, "120 BPM TICK TEST");
-    mkBtn(w, IDC_THEME, 606, 414, 150, 36, kThemes[g_theme].name);
-    mkBtn(w, IDC_SAVLOG, 560, 516, 306, 26, "DOWNLOAD LOG FOR DIAGNOSIS");
+    mkBtn(w, IDC_START, 14, 510, 140, 36, "");
+    mkBtn(w, IDC_APPLY, 162, 510, 150, 36, "APPLY + RESTART");
+    mkBtn(w, IDC_SAVE, 320, 510, 120, 36, "SAVE INI");
+    mkBtn(w, IDC_TICK, 448, 510, 150, 36, "120 BPM TICK TEST");
+    mkBtn(w, IDC_THEME, 606, 510, 150, 36, kThemes[g_theme].name);
+    mkBtn(w, IDC_SAVLOG, 560, 612, 306, 26, "DOWNLOAD LOG FOR DIAGNOSIS");
     HWND st = CreateWindowExA(0, "STATIC", "engine stopped", WS_CHILD,
-                              S(14), S(458), S(852), S(54),
+                              S(14), S(554), S(852), S(54),
                               w, (HMENU)(INT_PTR)IDC_STATUS, nullptr, nullptr);
     SendMessageA(st, WM_SETFONT, (WPARAM)g_fMono, TRUE);
-    tsTrackChild(st, 14, 458, 852, 54, &g_fMono);
+    tsTrackChild(st, 14, 554, 852, 54, &g_fMono);
     guiMakeTabStrip(w);
     guiBuildPages(w);
 }
@@ -6085,7 +5828,7 @@ static void guiPaintFrame(HDC dc, int cw, int ch) {
         for (int row = 0; row < 3; ++row) {
             const char* nl = strchr(p, '\n');
             std::string r(p, nl ? (size_t)(nl - p) : strlen(p));
-            const RECT stc = { S(14), S(458 + 18 * row), S(866), S(458 + 18 * row + 18) };
+            const RECT stc = { S(14), S(554 + 18 * row), S(866), S(554 + 18 * row + 18) };
             guiAAString(g, dc, stc, r.c_str(), guic::cAccent, g_fMono, 1);
             if (!nl) break;
             p = nl + 1;
@@ -7581,6 +7324,11 @@ static int engineMain(const std::string& iniPath, bool fgForce,
                "[twinspeak] route rears    : unconfigured rear leg = silent by design (empty device = empty out; the\n"
                "[twinspeak] route rears    : rears AND sides ride ONLY here)\n",
                g_cfg.gainRl, g_cfg.gainRl, g_cfg.gainRr, g_cfg.gainRr);
+    if (!g_leg[2].disabled)
+        tlog("[twinspeak] route rears    : center support ON -- ch3 (center) rides leg3 at 0.093 (9.3%%), a clean\n"
+             "                            identical L+R copy: a phantom image behind the seat that keeps the\n"
+             "                            separate-speaker spatial feel (v9.12.0) while the mains' center stays\n"
+             "                            uncolored; premium = no comb, no EQ, just gain\n");
     if (!g_leg[2].disabled && g_rplaceOn)
         tlog("[twinspeak] route rears    : rear PLACEMENT ON -- each rear runs through the behind-the-head chain\n"
              "                            (the pinna/shoulder EQ: flat low band, a 2-4 kHz body dip, a -4 dB HF shelf)\n"
@@ -7594,16 +7342,16 @@ static int engineMain(const std::string& iniPath, bool fgForce,
              "                            gain_center %.2f, the LFE fold's pattern (the output is stereo L+R).\n",
              g_cfg.gainCenter);
         tlog("[twinspeak] route out2     : center EQ idle -- it is out2-only and out2 is CLOSED; the fold is the\n"
-             "                            virtual center (v9.1.1: crosstalk cancellation + the HRTF convolution,\n"
-             "                            the same shaped sum on both mains; v9.10.0 TRUE CENTER adds a\n"
-             "                            median-plane early-reflection tail -- floor bounce 3.8 ms at 0.15,\n"
-             "                            lateral/ceiling 7.5 ms at 0.09, each through an air-absorption LP,\n"
+             "                            virtual center (v9.12.0: THE REARS' RECIPE -- the 5-band on-axis voicing,\n"
+             "                            a clean direct path, and the median-plane early-reflection tail: floor\n"
+             "                            bounce 3.8 ms at 0.15, lateral/ceiling 7.5 ms at 0.09, each through an\n"
+             "                            air-absorption LP; the v9.1.1 crosstalk cancellation, the HRTF convolution\n"
+             "                            and the content-chasing mask are GONE -- no comb, no masked frequencies;\n"
              "                            IDENTICAL on FL and FR so the image stays at 0 degrees)\n");
         tlog("[twinspeak] route out2     : TRUE CENTER voicing ON -- 5-band on-axis EQ (60 Hz +1, 450 Hz -1,\n"
-             "                            low shelf 105 Hz -3, 3 kHz presence +2, 8 kHz shelf -4) ahead of\n"
-             "                            the XTC + HRTF chain, the rears' pinna/shoulder EQ pattern; the\n"
-             "                            direct path stays CLEAN like the rears' -- the air LP rides the\n"
-             "                            reflection taps only\n");
+             "                            low shelf 105 Hz -3, 3 kHz presence +2, 8 kHz shelf -4), then the\n"
+             "                            CLEAN direct path -- the rears' pattern verbatim; the air LP rides\n"
+             "                            the reflection taps only, so the timbre is uncolored end to end\n");
     } else {
         tlog("[twinspeak] route out2     : L = R = %.2f*ch3(center) ONLY -- the mask isolates ch3 for this device alone\n"
                "[twinspeak] route out2     : (out2 is NOT a clone of the program audio) + %.0f Hz @ %.2f%% keep-alive\n",
@@ -8098,7 +7846,6 @@ static int engineMain(const std::string& iniPath, bool fgForce,
     for (int i = 0; i < 4; ++i) {
         if (g_leg[i].dev.pContext) ma_device_uninit(&g_leg[i].dev);
     }
-    centerVirtualShutdown();
     mixCrewShutdown();
     if (g_srcVol) { g_srcVol->Release(); g_srcVol = nullptr; }
     for (int i = 0; i < 4; ++i)
