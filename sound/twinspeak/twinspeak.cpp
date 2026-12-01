@@ -56,7 +56,7 @@
 #include <cstdarg>
 #include <objbase.h>
 #include <avrt.h>
-#define TWS_VERSION "9.14.0"
+#define TWS_VERSION "9.15.0"
 #include <propsys.h>
 #include <propidl.h>
 #include <mmdeviceapi.h>
@@ -140,10 +140,6 @@ struct Config {
     float       centerEqFreq   = 287.0f;
     float       centerEqGain   = 4.0f;
     float       centerEqQ      = 0.8f;
-    bool        surroundBass     = true;
-    float       surroundBassFreq = 200.0f;
-    float       surroundBassGain = 2.0f;
-    float       surroundBassQ    = 0.8f;
     bool        parallelMix     = true;
     bool        eqSlotOn[5]    = { true, false, false, false, false };
     float       eqSlotF[5]     = { 387.0f, 0.0f, 0.0f, 0.0f, 0.0f };
@@ -1227,11 +1223,10 @@ static void legUpdateServoTuning(int idx)
 static void mixBlock(int idx, const float* sc, float* chunk, size_t n);
 static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
                         const float gRL, const float gRR, const float gSL, const float gSR,
-                        const float gC, bool cLive, bool slLive, bool srLive,
+                        const float gC, bool cLive,
                         bool rlLive, bool rrLive, bool decAdv,
                         const float* sc, float* chunk, const size_t n);
 static void centerEqFlushZ();
-static void surroundBassFlushZ();
 static void rearDecFlushZ();
 static void rearPlaceFoldFlushZ();
 static void rearPlaceNativeFlushZ();
@@ -1519,7 +1514,7 @@ static void bufferSwitchFill(int idx, float* out, size_t frameCount) {
         }
         if (skipMix) {
             if (idx == 1) centerEqFlushZ();
-            if (idx == 0) { surroundBassFlushZ(); rearDecFlushZ(); rearPlaceFoldFlushZ(); centerVirtualFlushZ(); }
+            if (idx == 0) { lfePsyFlushZ(0); rearDecFlushZ(); rearPlaceFoldFlushZ(); centerVirtualFlushZ(); }
             if (idx == 2) rearPlaceNativeFlushZ();
         } else {
             mixBlock(idx, mixSrc, dst, produced);
@@ -1813,55 +1808,6 @@ static inline void lfePsyFlushZ(const int leg) {
     g_lfe.st[leg].z1 = 0.0f;
     g_lfe.st[leg].z2 = 0.0f;
 }
-struct SurroundBassEq {
-    bool    on     = false;
-    float   f0     = 0.0f;
-    float   gainDb = 0.0f;
-    float   q      = 0.0f;
-    float   b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-    float   z1L = 0.0f, z2L = 0.0f;
-    float   z1R = 0.0f, z2R = 0.0f;
-};
-static SurroundBassEq g_sbeq;
-static void surroundBassFlushZ()
-{
-    if (g_sbeq.on) {
-        g_sbeq.z1L = 0.0f; g_sbeq.z2L = 0.0f;
-        g_sbeq.z1R = 0.0f; g_sbeq.z2R = 0.0f;
-    }
-    lfePsyFlushZ(0);
-}
-static inline float sbPeak(const float x, float& z1, float& z2)
-{
-    const float y = g_sbeq.b0 * x + z1;
-    z1 = g_sbeq.b1 * x - g_sbeq.a1 * y + z2;
-    z2 = g_sbeq.b2 * x - g_sbeq.a2 * y;
-    return y;
-}
-static void surroundBassInit() {
-    g_sbeq.on = g_cfg.surroundBass;
-    if (!g_sbeq.on) return;
-    const float f0  = g_cfg.surroundBassFreq < 20.0f    ? 20.0f
-                    : g_cfg.surroundBassFreq > 20000.0f ? 20000.0f
-                    : g_cfg.surroundBassFreq;
-    const float gdb = g_cfg.surroundBassGain < -12.0f   ? -12.0f
-                    : g_cfg.surroundBassGain > 12.0f    ? 12.0f
-                    : g_cfg.surroundBassGain;
-    const float qv  = g_cfg.surroundBassQ < 0.1f        ? 0.1f
-                    : g_cfg.surroundBassQ > 10.0f       ? 10.0f
-                    : g_cfg.surroundBassQ;
-    const double A     = pow(10.0, (double)gdb / 40.0);
-    const double w0    = kTwoPi * (double)f0 / (double)kSampleRate;
-    const double alpha = sin(w0) / (2.0 * (double)qv);
-    const double b0 = 1.0 + alpha * A, b1 = -2.0 * cos(w0), b2 = 1.0 - alpha * A;
-    const double a0 = 1.0 + alpha / A, a1 = -2.0 * cos(w0), a2 = 1.0 - alpha / A;
-    g_sbeq.f0 = f0; g_sbeq.gainDb = gdb; g_sbeq.q = qv;
-    g_sbeq.b0 = (float)(b0 / a0); g_sbeq.b1 = (float)(b1 / a0);
-    g_sbeq.b2 = (float)(b2 / a0); g_sbeq.a1 = (float)(a1 / a0);
-    g_sbeq.a2 = (float)(a2 / a0);
-    g_sbeq.z1L = g_sbeq.z2L = 0.0f;
-    g_sbeq.z1R = g_sbeq.z2R = 0.0f;
-}
 static constexpr int   kRearApD1  = 29;
 static constexpr int   kRearApD2  = 113;
 static constexpr float kRearApG1  = 0.68f;
@@ -2108,10 +2054,10 @@ static void rearArmPair(RearPlace& st, float* outRL, float* outRR, float* outSL,
     rearArmRun(inS6, inS5, outSR, n, st.sideR, false);
 }
 static constexpr int   kCvcPreD    = 1024;
-static constexpr int   kCvcApLD[3] = { 97, 109, 114 };
-static constexpr int   kCvcApRD[3] = { 101, 107, 118 };
+static constexpr int   kCvcApLD[3] = { 134, 176, 190 };
+static constexpr int   kCvcApRD[3] = { 139, 173, 199 };
 static constexpr float kCvcApG[3]  = { 0.55f, -0.50f, 0.55f };
-static constexpr float kCvcRvbWet  = 0.140f;
+static constexpr float kCvcRvbWet  = 0.200f;
 static constexpr float kCvcCombD   = 4.8f;
 static constexpr float kCvcCombG   = 0.60f;
 static constexpr float kCvcCombN   = 0.8574929f;
@@ -2201,14 +2147,12 @@ static void centerVirtualInit()
     tlog("[twinspeak] center        : uncolored virtual center (v9.12.0) -- the rears' recipe: 5-band voicing,\n"
          "                            clean direct path; the v9.1.1 XTC/HRTF combs and the mask estimator's\n"
          "                            thread pool are gone entirely\n"
-         "                            v9.14.0 THE CHURCH: the room grew a nave -- a passive church reverb, 400 Hz\n"
-         "                            high-pass (a nave does not re-radiate bass), a 36 ms ring after a 21.3 ms\n"
-         "                            predelay (1024-sample line, 320-sample allpass loops), wet at -17 dB;\n"
-         "                            the v9.13 room was inaudible, and a 0.1 ms comb filter in place of the\n"
-         "                            low-pass: notches at 5 and 15 kHz, a peak at 10 kHz -- the bright, hollow\n"
-         "                            color of a hard nave. The mid half stays identical on FL/FR (0 degrees);\n"
-         "                            the side half rides opposite, energy-balanced. The leg3 9.3% center copy\n"
-         "                            is gone too -- inaudible, a waste of a leg; the rears play the rears\n");
+         "                            v9.15.0 THE BIGGER NAVE: the ring stretched from 36 to 60 ms (505-sample\n"
+         "                            allpass loops, gains untouched) and the wet rose from -17 to -14 dB -- the\n"
+         "                            v9.14 church was too shy; still a 400 Hz high-pass, a 21.3 ms predelay\n"
+         "                            and the 0.1 ms comb: notches at 5 and 15 kHz, a peak at 10 kHz. The mid\n"
+         "                            half stays identical on FL/FR (0 degrees); the side half rides opposite,\n"
+         "                            energy-balanced\n");
 }
 static inline float cvRun(const float x, CenterVirtual& cv, float& sOut)
 {
@@ -2242,9 +2186,7 @@ struct MixJob {
     const float* sc = nullptr;
     size_t       n  = 0;
     bool centerFold = false, cLive = false;
-    bool sbOn = false, slLive = false, srLive = false;
     bool rlLive = false, rrLive = false, decAdv = false;
-    float sbZ1L = 0.0f, sbZ2L = 0.0f, sbZ1R = 0.0f, sbZ2R = 0.0f;
     float rdBufL[2][256] = {}, rdBufR[2][256] = {};
     int   rdIdx = 0;
     CenterVirtual cvc;
@@ -2256,7 +2198,6 @@ static MixJob         g_mixJob;
 static std::atomic<long> g_mixSeq{0};
 struct alignas(64) MixLaneOut {
     float term[kScratchFrames] = {};
-    float sbZ1L = 0.0f, sbZ2L = 0.0f, sbZ1R = 0.0f, sbZ2R = 0.0f;
     float rdBufL[2][256] = {}, rdBufR[2][256] = {};
     int   rdIdx = 0;
     CenterVirtual cvc;
@@ -2277,8 +2218,6 @@ static unsigned g_mixCrewMissStreak = 0;
 static unsigned g_mixCrewCool       = 0;
 static void mixCrewLane(const MixJob& j, const int lane, MixLaneOut& out)
 {
-    out.sbZ1L = j.sbZ1L; out.sbZ2L = j.sbZ2L;
-    out.sbZ1R = j.sbZ1R; out.sbZ2R = j.sbZ2R;
     memcpy(out.rdBufL, j.rdBufL, sizeof(out.rdBufL));
     memcpy(out.rdBufR, j.rdBufR, sizeof(out.rdBufR));
     out.rdIdx = j.rdIdx;
@@ -2302,14 +2241,11 @@ static void mixCrewLane(const MixJob& j, const int lane, MixLaneOut& out)
         }
     } else if (lane == 1) {
         for (size_t i = 0; i < n; ++i)
-            out.term[i] = (j.sbOn && j.slLive) ? sbPeak(sc[i * kInCh + 4], out.sbZ1L, out.sbZ2L)
-                                               : sc[i * kInCh + 4];
+            out.term[i] = sc[i * kInCh + 4];
         if (j.rplaceOn) {
             float inL[kScratchFrames], inR[kScratchFrames];
-            float z1 = out.sbZ1R, z2 = out.sbZ2R;
             for (size_t i = 0; i < n; ++i)
-                inR[i] = (j.sbOn && j.srLive) ? sbPeak(sc[i * kInCh + 5], z1, z2)
-                                              : sc[i * kInCh + 5];
+                inR[i] = sc[i * kInCh + 5];
             for (size_t i = 0; i < n; ++i) {
                 inL[i] = j.gSL * out.term[i];
                 inR[i] = j.gSR * inR[i];
@@ -2318,14 +2254,11 @@ static void mixCrewLane(const MixJob& j, const int lane, MixLaneOut& out)
         }
     } else if (lane == 2) {
         for (size_t i = 0; i < n; ++i)
-            out.term[i] = (j.sbOn && j.srLive) ? sbPeak(sc[i * kInCh + 5], out.sbZ1R, out.sbZ2R)
-                                               : sc[i * kInCh + 5];
+            out.term[i] = sc[i * kInCh + 5];
         if (j.rplaceOn) {
             float inL[kScratchFrames], inR[kScratchFrames];
-            float z1 = out.sbZ1L, z2 = out.sbZ2L;
             for (size_t i = 0; i < n; ++i)
-                inL[i] = (j.sbOn && j.slLive) ? sbPeak(sc[i * kInCh + 4], z1, z2)
-                                              : sc[i * kInCh + 4];
+                inL[i] = sc[i * kInCh + 4];
             for (size_t i = 0; i < n; ++i) {
                 inL[i] = j.gSL * inL[i];
                 inR[i] = j.gSR * out.term[i];
@@ -2508,7 +2441,7 @@ static thread_local float g_rpNoutSL[kScratchFrames];
 static thread_local float g_rpNoutSR[kScratchFrames];
 static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
                         const float gRL, const float gRR, const float gSL, const float gSR,
-                        const float gC, bool cLive, bool slLive, bool srLive,
+                        const float gC, bool cLive,
                         bool rlLive, bool rrLive, bool decAdv,
                         const float* sc, float* chunk, const size_t n)
 {
@@ -2516,10 +2449,7 @@ static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
     j.sc = sc;  j.n = n;
     j.centerFold = g_centerFold;
     j.cLive = cLive;
-    j.sbOn = g_sbeq.on;  j.slLive = slLive;  j.srLive = srLive;
     j.rlLive = rlLive;   j.rrLive = rrLive;  j.decAdv = decAdv;
-    j.sbZ1L = g_sbeq.z1L; j.sbZ2L = g_sbeq.z2L;
-    j.sbZ1R = g_sbeq.z1R; j.sbZ2R = g_sbeq.z2R;
     memcpy(j.rdBufL, g_rdecL.buf, sizeof(j.rdBufL));
     memcpy(j.rdBufR, g_rdecR.buf, sizeof(j.rdBufR));
     j.rdIdx = (g_rdecL.idx[1] << 7) | g_rdecL.idx[0];
@@ -2580,8 +2510,8 @@ static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
             const float lfe = gLfe * lfePsyRun(0, f[3]);
             const float cf  = cLive ? gC * Lc->term[i] : 0.0f;
             const float cs  = gC * Lc->term2[i];
-            const float s5  = (g_sbeq.on && slLive) ? L5->term[i] : f[4];
-            const float s6  = (g_sbeq.on && srLive) ? L6->term[i] : f[5];
+            const float s5  = f[4];
+            const float s6  = f[5];
             if (j.rplaceOn) {
                 o[0] = gL * f[0] + lfe + cf + cs + L6r->term2[i] + L5->term2[i];
                 o[1] = gR * f[1] + lfe + cf - cs + L7r->term2[i] + L6->term2[i];
@@ -2595,8 +2525,8 @@ static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
             const float* f = sc + i * kInCh;
             float* o = chunk + i * kOutCh1;
             const float lfe = gLfe * lfePsyRun(0, f[3]);
-            const float s5  = (g_sbeq.on && slLive) ? L5->term[i] : f[4];
-            const float s6  = (g_sbeq.on && srLive) ? L6->term[i] : f[5];
+            const float s5  = f[4];
+            const float s6  = f[5];
             if (j.rplaceOn) {
                 o[0] = gL * f[0] + lfe + L6r->term2[i] + L5->term2[i];
                 o[1] = gR * f[1] + lfe + L7r->term2[i] + L6->term2[i];
@@ -2606,8 +2536,6 @@ static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
             }
         }
     }
-    g_sbeq.z1L = L5->sbZ1L; g_sbeq.z2L = L5->sbZ2L;
-    g_sbeq.z1R = L6->sbZ1R; g_sbeq.z2R = L6->sbZ2R;
     memcpy(g_rdecL.buf, L6r->rdBufL, sizeof(g_rdecL.buf));
     memcpy(g_rdecR.buf, L7r->rdBufR, sizeof(g_rdecR.buf));
     g_rdecL.idx[0] = L6r->rdIdx & 127;
@@ -2629,16 +2557,6 @@ static void mixBlock(int idx, const float* sc, float* chunk, size_t n) {
         const float gRR = g_rearFold ? g_cfg.gainRr : 0.0f;
         const float gSL = g_rearFold ? g_cfg.gainSl : g_cfg.gainSl * kSurroundSplit;
         const float gSR = g_rearFold ? g_cfg.gainSr : g_cfg.gainSr * kSurroundSplit;
-        bool slLive = false, srLive = false;
-        if (g_sbeq.on) {
-            for (size_t i = 0; i < n; ++i) {
-                if (sc[i * kInCh + 4] != 0.0f) slLive = true;
-                if (sc[i * kInCh + 5] != 0.0f) srLive = true;
-                if (slLive && srLive) break;
-            }
-            if (!slLive) { g_sbeq.z1L = 0.0f; g_sbeq.z2L = 0.0f; }
-            if (!srLive) { g_sbeq.z1R = 0.0f; g_sbeq.z2R = 0.0f; }
-        }
         bool rlLive = false, rrLive = false;
         if (g_rearFold) {
             for (size_t i = 0; i < n; ++i) {
@@ -2655,7 +2573,7 @@ static void mixBlock(int idx, const float* sc, float* chunk, size_t n) {
             for (size_t i = 0; i < n; ++i)
                 if (sc[i * kInCh + 2] != 0.0f) { cLive = true; break; }
         mixCrewLeg1(gL, gR, gLfe, gRL, gRR, gSL, gSR, g_cfg.gainCenter, cLive,
-                    slLive, srLive, rlLive, rrLive, decAdv, sc, chunk, n);
+                    rlLive, rrLive, decAdv, sc, chunk, n);
     } else if (idx == 1) {
         const float gC = g_cfg.gainCenter;
         const float lfe4g = (g_lfeFoldLeg == 1) ? g_cfg.gainLfe : 0.0f;
@@ -2818,7 +2736,7 @@ static void writeTemplate(const char* path) {
     FILE* f = fopen(path, "w");
     if (!f) return;
     fprintf(f,
-        "; twinspeak v9.14.0 config -- BIT-EXACT ASIO-strict engine: out1 = L/R + LFE fold,\n"
+        "; twinspeak v9.15.0 config -- BIT-EXACT ASIO-strict engine: out1 = L/R + LFE fold,\n"
         "; out2 = center ONLY, out3 = the rear pair ON ONE DEVICE + the v8.4.6 side\n"
         "; folds (ch5 onto the left output, ch6 onto the right; optional; an EMPTY\n"
         "; device keeps the rears silent), no resampler anywhere.\n"
@@ -2851,7 +2769,7 @@ static void writeTemplate(const char* path) {
         "; 2.96 ms per side, the SAME chain on both sides so the rear image stays put).\n"
         "; A REAL leg3\n"
         "; splits the surround 60/60: the mains carry it with the phase\n"
-        "; trick AND the rears carry it natively, both at 60%.\n"
+        "; trick AND the rears carry it natively, both at 60%%.\n"
         "; v9.7.0 REAR PLACEMENT: the rears and surrounds run through a\n"
         "; behind-the-head chain wherever they play -- a rear-pinna EQ\n"
         "; (flat low band, 2-4 kHz body dip, -4 dB HF shelf), each speaker\n"
@@ -2904,16 +2822,17 @@ static void writeTemplate(const char* path) {
         "; frequency sits masked the way the XTC's notches used to.\n"
         "; The window also grew 96 px\n"
         "; taller; only the body stretched, the chrome kept its offsets.\n"
-        "; v9.14.0 THE CHURCH: the center's reverb is now a passive church\n"
-        "; reverb -- a 400 Hz high-pass (the nave does not re-radiate bass),\n"
-        "; a 36 ms ring after a 21.3 ms predelay (1024-sample line,\n"
-        "; 320-sample allpass loops), wet at -17 dB (slightly louder than v9.13,\n"
-        "; which was inaudible), and a 0.1 ms comb filter in place of the\n"
+        "; v9.14.0 THE CHURCH, v9.15.0 THE BIGGER NAVE: the center's\n"
+        "; reverb is a passive church reverb -- a 400 Hz high-pass (the\n"
+        "; nave does not re-radiate bass), a 60 ms ring after a 21.3 ms\n"
+        "; predelay (1024-sample line, ~505-sample allpass loops), wet\n"
+        "; at -14 dB (v9.13's -20 dB room was inaudible; v9.15 raised\n"
+        "; it from -17), and a 0.1 ms comb filter in place of the\n"
         "; low-pass: notches at 5 and 15 kHz, a peak at 10 kHz -- the\n"
         "; bright, hollow color of a hard nave. The mid half of the tail\n"
         "; stays identical on FL/FR (the image stays at 0 degrees); the\n"
         "; side half is added to FL and subtracted from FR, energy-\n"
-        "; balanced. The leg3 center copy (v9.12.0's 9.3% ch3 on the\n"
+        "; balanced. The leg3 center copy (v9.12.0's 9.3%% ch3 on the\n"
         "; rears) is GONE -- it did nothing audible, so the rears play\n"
         "; the rears and nothing else.\n"
         "\n"
@@ -2995,7 +2914,7 @@ static void writeTemplate(const char* path) {
         "; them).\n"
         "input_is_output = on\n"
         "; v9.5.0 PACKET MODE: on (default) = every leg corrects clock drift\n"
-        "; EVERY packet (a sub-0.1% rate bend -- the ring never runs dry,\n"
+        "; EVERY packet (a sub-0.1%% rate bend -- the ring never runs dry,\n"
         "; nothing clicks) and a device set to a non-48k rate is resampled\n"
         "; BY THE ENGINE (Hermite) to exactly that rate; matched clocks ride\n"
         "; the bit-exact path unchanged. off = the v9.4.0 warden discipline.\n"
@@ -3076,37 +2995,13 @@ static void writeTemplate(const char* path) {
         "eq_slot5_gain = 0\n"
         "eq_slot5_q = 0\n"
         "\n"
-        "; SURROUND BASS RESTORE (v8.5.1): a peaking boost on the cable's\n"
-        "; SURROUND channels (ch5 SL / ch6 SR), taken from their ORIGINAL\n"
-        "; samples BEFORE the wide fold applies the matrix-encoding phase\n"
-        "; trick (each surround in-phase on its own side, inverted at half\n"
-        "; gain on the opposite side). The trick keeps the surround off the\n"
-        "; front image, but the inverted copy partially CANCELS the\n"
-        "; surround's own bass at the seat -- bass is omnidirectional and\n"
-        "; the polarity survives the air path at these frequencies, so the\n"
-        "; two speakers sum coherently to ~0.5x, a ~6 dB dip in the\n"
-        "; surround's low band: THE HOLLOW. The boost reinforces the\n"
-        "; surround's low band first so the cancellation starts from a\n"
-        "; fuller signal; the matrix ratios themselves are untouched. It\n"
-        "; rides the fold ONLY: the mains, center, LFE and rears are\n"
-        "; untouched, and with a rear device set (leg3) the surround plays\n"
-        "; natively with no trick -- the boost stays off there too.\n"
-        "; surround_bass       -- on/off (default ON: the fold is built in\n"
-        ";                        and ships hollow; off restores the\n"
-        ";                        bit-exact fold).\n"
-        "; surround_bass_freq  -- the peak's center in Hz (default 200).\n"
-        "; surround_bass_gain  -- boost in dB (default 2.0). The fold's bass\n"
-        ";                        dip is ~6 dB deep at the seat; +2 hands two\n"
-        ";                        of those back (subtle), raise toward +6 to\n"
-        ";                        fully even it out. Stacks with gain_sl /\n"
-        ";                        gain_sr like the center EQ stacks with\n"
-        ";                        gain_center.\n"
-        "; surround_bass_q     -- sharpness (default 0.8, a broad musical\n"
-        ";                        bump covering roughly 100-500 Hz).\n"
-        "surround_bass = on\n"
-        "surround_bass_freq = 200\n"
-        "surround_bass_gain = 2.0\n"
-        "surround_bass_q = 0.8\n"
+        "; v9.15.0 THE SURROUND BASS RESTORE RETIRED: the surround_bass,\n"
+        "; surround_bass_freq, surround_bass_gain and surround_bass_q keys\n"
+        "; are read-and-ignored now (leave them in an old ini or delete\n"
+        "; them -- they do nothing). The rear and surround chains carry\n"
+        "; their own placement and room EQ (v9.7.0/v9.9.0), so v8.5.1's\n"
+        "; peaking boost on ch5/ch6 is gone and the wide fold is\n"
+        "; bit-exact again.\n"
         "\n"
         "; VOLUME (v9.5.1: volume_endpoint RETIRED): the Windows volume of\n"
         "; the cable input itself -- input_device's own render endpoint -- is\n"
@@ -3424,11 +3319,9 @@ static bool loadIni(const char* path) {
         else if (key == "center_eq_freq") g_cfg.centerEqFreq = (float)atof(val.c_str());
         else if (key == "center_eq_gain") g_cfg.centerEqGain = (float)atof(val.c_str());
         else if (key == "center_eq_q")    g_cfg.centerEqQ    = (float)atof(val.c_str());
-        else if (key == "surround_bass")      g_cfg.surroundBass     = !isOff(val);
         else if (key == "parallel_mix")       g_cfg.parallelMix      = !isOff(val);
-        else if (key == "surround_bass_freq") g_cfg.surroundBassFreq = (float)atof(val.c_str());
-        else if (key == "surround_bass_gain") g_cfg.surroundBassGain = (float)atof(val.c_str());
-        else if (key == "surround_bass_q")    g_cfg.surroundBassQ    = (float)atof(val.c_str());
+        else if (key == "surround_bass" || key == "surround_bass_freq" ||   // v9.15.0: retired
+                 key == "surround_bass_gain" || key == "surround_bass_q") ;
         else if (key.rfind("eq_slot", 0) == 0 && key.size() > 8 &&
                  key[7] >= '1' && key[7] <= '5') {
             const int n = key[7] - '1';
@@ -3749,7 +3642,7 @@ static void landReopenedRing(int idx) {
     if (have > want)
         L.raw.discardOldest((size_t)(have - want));
     if (idx == 0) {
-        surroundBassFlushZ();
+        lfePsyFlushZ(0);
         rearDecFlushZ();
         rearPlaceFoldFlushZ();
         centerVirtualFlushZ();
@@ -4713,11 +4606,7 @@ static std::string cfgValueText(const std::string& key) {
     else if (key == "center_eq_freq")    { snprintf(b, 64, "%g", g_cfg.centerEqFreq); return b; }
     else if (key == "center_eq_gain")    { snprintf(b, 64, "%g", g_cfg.centerEqGain); return b; }
     else if (key == "center_eq_q")       { snprintf(b, 64, "%g", g_cfg.centerEqQ); return b; }
-    else if (key == "surround_bass")     return boolText(g_cfg.surroundBass);
     else if (key == "parallel_mix")      return boolText(g_cfg.parallelMix);
-    else if (key == "surround_bass_freq"){ snprintf(b, 64, "%g", g_cfg.surroundBassFreq); return b; }
-    else if (key == "surround_bass_gain"){ snprintf(b, 64, "%g", g_cfg.surroundBassGain); return b; }
-    else if (key == "surround_bass_q")   { snprintf(b, 64, "%g", g_cfg.surroundBassQ); return b; }
     else if (key.rfind("eq_slot", 0) == 0 && key.size() > 8 &&
              key[7] >= '1' && key[7] <= '5') {
         const int n = key[7] - '1';
@@ -4761,7 +4650,6 @@ static const char* kIniKeys[] = {
     "output_device4",
     "gain_l", "gain_r", "gain_rl", "gain_rr", "gain_sl", "gain_sr", "gain_lfe", "gain_center",
     "center_eq", "center_eq_freq", "center_eq_gain", "center_eq_q",
-    "surround_bass", "surround_bass_freq", "surround_bass_gain", "surround_bass_q",
     "parallel_mix",
     "eq_slot1_on", "eq_slot1_freq", "eq_slot1_gain", "eq_slot1_q",
     "eq_slot2_on", "eq_slot2_freq", "eq_slot2_gain", "eq_slot2_q",
@@ -5032,7 +4920,7 @@ static void guiBuildPages(HWND w) {
          "empty leg2 = simulated center: mains must be a stereo pair (2.1 with the\n"
          "sub if you have one); the center plays through the rears' clean\n"
          "recipe (voicing EQ, clean dry path) plus a passive church reverb\n"
-         "(-17 dB, 400 Hz HP, 36 ms, 0.1 ms comb) that reads as its own\n"
+         "(-14 dB, 400 Hz HP, 60 ms, 0.1 ms comb) that reads as its own\n"
          "speaker in its own nave.\n"
          "empty leg3 = simulated surround + rears: the rears fold through a flat\n"
          "all-pass decorrelator (no comb coloration),\n"
@@ -6754,7 +6642,6 @@ static int engineMain(const std::string& iniPath, bool fgForce,
         if (g_kaTable[i] == 0.0f) g_kaTable[i] = 1.0f / 32768.0f;
     centerEqInit();
     lfePsyInit();
-    surroundBassInit();
     rearPlaceInit();
     centerVirtualInit();
     mixCrewInit();
@@ -7341,16 +7228,6 @@ static int engineMain(const std::string& iniPath, bool fgForce,
          "                            + the universal 20 Hz @ 0.1%% keep-alive on FL/FR (v8.4.5, every gap)\n",
          g_cfg.gainL, g_cfg.gainLfe, g_cfg.gainR, g_cfg.gainLfe);
     if (g_rearFold) {
-        if (g_sbeq.on)
-            tlog("[twinspeak] route out1     : surround bass ON -- peaking %.0f Hz %+.1f dB Q %.2f on ch5/ch6 (SL/SR),\n"
-                 "                            taken from the ORIGINAL samples BEFORE the wide fold applies the\n"
-                 "                            phase trick: the trick's inverted half-gain cross dips the surround's\n"
-                 "                            own bass ~6 dB at the seat (the hollow sound) -- the boost hands some\n"
-                 "                            back first (raise surround_bass_gain toward 6 to fully even it;\n"
-                 "                            surround_bass = off restores the bit-exact fold)\n",
-                 g_sbeq.f0, g_sbeq.gainDb, g_sbeq.q);
-        else
-            tlog("[twinspeak] route out1     : surround bass off -- the wide fold is bit-exact (surround_bass = off)\n");
         if (g_rplaceOn)
             tlog("[twinspeak] route out1     : rear PLACEMENT ON -- the folded rears and surrounds run through the\n"
                  "                            behind-the-head chain before summing onto FL/FR (the pinna/shoulder EQ\n"
@@ -7396,8 +7273,8 @@ static int engineMain(const std::string& iniPath, bool fgForce,
              "                            virtual center (v9.12.0: THE REARS' RECIPE -- the 5-band on-axis voicing,\n"
              "                            a clean direct path; the v9.1.1 crosstalk cancellation, the HRTF convolution\n"
              "                            and the content-chasing mask are GONE -- no comb, no masked frequencies;\n"
-             "                            v9.14.0 THE CHURCH: a passive church reverb around the center -- 400 Hz\n"
-             "                            high-pass, 36 ms length, wet at -17 dB (slightly louder), and a 0.1 ms\n"
+             "                            v9.15.0 THE CHURCH: a passive church reverb around the center -- 400 Hz\n"
+             "                            high-pass, 60 ms length, wet at -14 dB, and a 0.1 ms\n"
              "                            comb filter instead of the low-pass: notches at 5/15 kHz, peak at\n"
              "                            10 kHz, the hard, hollow color of a nave. The mid half is IDENTICAL\n"
              "                            on FL/FR (0 degrees) while the side half is added to FL and subtracted\n"
@@ -7406,7 +7283,7 @@ static int engineMain(const std::string& iniPath, bool fgForce,
         tlog("[twinspeak] route out2     : TRUE CENTER voicing ON -- 5-band on-axis EQ (60 Hz +1, 450 Hz -1,\n"
              "                            low shelf 105 Hz -3, 3 kHz presence +2, 8 kHz shelf -4), then the\n"
              "                            CLEAN direct path -- purely the voicing EQ, nothing else; the church\n"
-             "lives entirely in the -17 dB comb-colored tail, uncolored end to end\n");
+             "                            lives entirely in the -14 dB comb-colored tail, uncolored end to end\n");
     } else {
         tlog("[twinspeak] route out2     : L = R = %.2f*ch3(center) ONLY -- the mask isolates ch3 for this device alone\n"
                "[twinspeak] route out2     : (out2 is NOT a clone of the program audio) + %.0f Hz @ %.2f%% keep-alive\n",
