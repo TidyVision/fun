@@ -56,7 +56,7 @@
 #include <cstdarg>
 #include <objbase.h>
 #include <avrt.h>
-#define TWS_VERSION "9.13.0"
+#define TWS_VERSION "9.14.0"
 #include <propsys.h>
 #include <propidl.h>
 #include <mmdeviceapi.h>
@@ -2107,22 +2107,27 @@ static void rearArmPair(RearPlace& st, float* outRL, float* outRR, float* outSL,
     rearArmRun(inS5, inS6, outSL, n, st.sideL, false);
     rearArmRun(inS6, inS5, outSR, n, st.sideR, false);
 }
-static constexpr int   kCvcPreD    = 256;
-static constexpr int   kCvcApLD[3] = { 149, 199, 241 };
-static constexpr int   kCvcApRD[3] = { 167, 223, 251 };
-static constexpr float kCvcApG[3]  = { 0.62f, -0.57f, 0.66f };
-static constexpr float kCvcRvbWet  = 0.100f;
+static constexpr int   kCvcPreD    = 1024;
+static constexpr int   kCvcApLD[3] = { 97, 109, 114 };
+static constexpr int   kCvcApRD[3] = { 101, 107, 118 };
+static constexpr float kCvcApG[3]  = { 0.55f, -0.50f, 0.55f };
+static constexpr float kCvcRvbWet  = 0.140f;
+static constexpr float kCvcCombD   = 4.8f;
+static constexpr float kCvcCombG   = 0.60f;
+static constexpr float kCvcCombN   = 0.8574929f;
 static_assert(kCvcPreD > 0 && (kCvcPreD & (kCvcPreD - 1)) == 0,
               "the center room predelay must be a power of two");
 static_assert(kCvcApLD[2] + 2 <= 256 && kCvcApRD[2] + 2 <= 256,
               "the center room cascades must hold their taps");
 struct CenterVirtual {
     float vz1[5] = {}, vz2[5] = {};
-    float pd[256] = {};
+    float pd[1024] = {};
     int   pidx = 0;
     float apL[3][256] = {}, apR[3][256] = {};
     int   apLi[2][3] = {};
-    float hz1 = 0.0f, hz2 = 0.0f, lz1 = 0.0f, lz2 = 0.0f;
+    float hz1 = 0.0f, hz2 = 0.0f;
+    float cb[8] = {};
+    int   cidx = 0;
 };
 static CenterVirtual g_cvc;
 static void centerVirtualFlushZ()
@@ -2135,7 +2140,8 @@ static void centerVirtualFlushZ()
     memset(g_cvc.apR, 0, sizeof(g_cvc.apR));
     memset(g_cvc.apLi, 0, sizeof(g_cvc.apLi));
     g_cvc.hz1 = 0.0f; g_cvc.hz2 = 0.0f;
-    g_cvc.lz1 = 0.0f; g_cvc.lz2 = 0.0f;
+    memset(g_cvc.cb, 0, sizeof(g_cvc.cb));
+    g_cvc.cidx = 0;
 }
 struct CvcVoice {
     float b0[5] = {1,1,1,1,1}, b1[5] = {0,0,0,0,0}, b2[5] = {0,0,0,0,0};
@@ -2144,7 +2150,6 @@ struct CvcVoice {
 static CvcVoice g_cvq;
 struct CvcWet {
     float hb0 = 1.0f, hb1 = 0.0f, hb2 = 0.0f, ha1 = 0.0f, ha2 = 0.0f;
-    float lb0 = 1.0f, lb1 = 0.0f, lb2 = 0.0f, la1 = 0.0f, la2 = 0.0f;
 };
 static CvcWet g_cvcw;
 static void centerVoicingInit()
@@ -2180,23 +2185,13 @@ static void centerVoicingInit()
         g_cvq.a2[s] = (float)(a2 / a0);
     }
     {
-        const double aw = kTwoPi * 230.0 / (double)kSampleRate;
+        const double aw = kTwoPi * 400.0 / (double)kSampleRate;
         const double ca = cos(aw), sa = sin(aw), al = sa / (2.0 * 0.70710678118654752);
         const double b0 =  (1.0 + ca) / 2.0, b1 = -(1.0 + ca), b2 = (1.0 + ca) / 2.0;
         const double a0 = 1.0 + al, a1 = -2.0 * ca, a2 = 1.0 - al;
         g_cvcw.hb0 = (float)(b0 / a0); g_cvcw.hb1 = (float)(b1 / a0);
         g_cvcw.hb2 = (float)(b2 / a0); g_cvcw.ha1 = (float)(a1 / a0);
         g_cvcw.ha2 = (float)(a2 / a0);
-    }
-    {
-        const double bw = kTwoPi * 4200.0 / (double)kSampleRate;
-        const double cb = cos(bw), sb = sin(bw), bl = sb / (2.0 * 0.70710678118654752);
-        const float  p0 =  (float)((1.0 + cb) / 2.0), p1 = (float)(-(1.0 + cb));
-        const float  p2 =  (float)((1.0 + cb) / 2.0);
-        const float  q0 = (float)(1.0 + bl), q1 = (float)(-2.0 * cb), q2 = (float)(1.0 - bl);
-        g_cvcw.lb0 = p0 / q0; g_cvcw.lb1 = p1 / q0;
-        g_cvcw.lb2 = p2 / q0; g_cvcw.la1 = q1 / q0;
-        g_cvcw.la2 = q2 / q0;
     }
 }
 static void centerVirtualInit()
@@ -2206,13 +2201,14 @@ static void centerVirtualInit()
     tlog("[twinspeak] center        : uncolored virtual center (v9.12.0) -- the rears' recipe: 5-band voicing,\n"
          "                            clean direct path; the v9.1.1 XTC/HRTF combs and the mask estimator's\n"
          "                            thread pool are gone entirely\n"
-         "                            v9.13.0 THE ROOM: the center gained the small reverberation a real center\n"
-         "                            speaker has -- 5.3 ms predelay into two 3-stage allpass cascades (12.3 and\n"
-         "                            13.4 ms) with different delays per side, 230 Hz - 4.2 kHz, -20 dB wet; the\n"
-         "                            mid half is identical on FL/FR while the side half rides opposite on FL/FR.\n"
-         "                            The v9.10 sparse taps (182/360) are gone -- they were a 2-tap comb on the\n"
-         "                            direct path; the dense room replaces them, so the dry path is now purely\n"
-         "                            the voicing EQ (measured: per-side ripple 2.9 dB -> under 1 dB)\n");
+         "                            v9.14.0 THE CHURCH: the room grew a nave -- a passive church reverb, 400 Hz\n"
+         "                            high-pass (a nave does not re-radiate bass), a 36 ms ring after a 21.3 ms\n"
+         "                            predelay (1024-sample line, 320-sample allpass loops), wet at -17 dB;\n"
+         "                            the v9.13 room was inaudible, and a 0.1 ms comb filter in place of the\n"
+         "                            low-pass: notches at 5 and 15 kHz, a peak at 10 kHz -- the bright, hollow\n"
+         "                            color of a hard nave. The mid half stays identical on FL/FR (0 degrees);\n"
+         "                            the side half rides opposite, energy-balanced. The leg3 9.3% center copy\n"
+         "                            is gone too -- inaudible, a waste of a leg; the rears play the rears\n");
 }
 static inline float cvRun(const float x, CenterVirtual& cv, float& sOut)
 {
@@ -2223,13 +2219,15 @@ static inline float cvRun(const float x, CenterVirtual& cv, float& sOut)
     const float h  = g_cvcw.hb0 * pre + cv.hz1;
     cv.hz1 = g_cvcw.hb1 * pre - g_cvcw.ha1 * h + cv.hz2;
     cv.hz2 = g_cvcw.hb2 * pre - g_cvcw.ha2 * h;
-    const float lp = g_cvcw.lb0 * h + cv.lz1;
-    cv.lz1 = g_cvcw.lb1 * h - g_cvcw.la1 * lp + cv.lz2;
-    cv.lz2 = g_cvcw.lb2 * h - g_cvcw.la2 * lp;
-    float aL = lp;
+    const int   c0 = (cv.cidx + 4) & 7, c1 = (cv.cidx + 3) & 7;
+    const float xd = 0.2f * cv.cb[c0] + 0.8f * cv.cb[c1];
+    cv.cb[cv.cidx] = h;
+    cv.cidx = (cv.cidx + 1) & 7;
+    const float cm = kCvcCombN * (h + kCvcCombG * xd);
+    float aL = cm;
     for (int st = 0; st < 3; ++st)
         aL = rearApStage(aL, cv.apL[st], cv.apLi[0][st], kCvcApLD[st], kCvcApG[st]);
-    float aR = lp;
+    float aR = cm;
     for (int st = 0; st < 3; ++st)
         aR = rearApStage(aR, cv.apR[st], cv.apLi[1][st], kCvcApRD[st], kCvcApG[st]);
     const float wl = kCvcRvbWet * aL;
@@ -2624,7 +2622,6 @@ static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
         g_rplaceFold.rearR = L7r->rp.rearR;
     }
 }
-static constexpr float kCtrLeg3 = 0.093f;
 static void mixBlock(int idx, const float* sc, float* chunk, size_t n) {
     if (idx == 0) {
         const float gL = g_cfg.gainL, gR = g_cfg.gainR, gLfe = g_cfg.gainLfe;
@@ -2711,9 +2708,8 @@ static void mixBlock(int idx, const float* sc, float* chunk, size_t n) {
                         g_rpNinRL, g_rpNinRR, g_rpNinS5, g_rpNinS6, n);
             for (size_t i = 0; i < n; ++i) {
                 const float* f = sc + i * kInCh;
-                const float csp = kCtrLeg3 * f[2];
-                chunk[i * 2 + 0] = g_rpNoutRL[i] + g_rpNoutSL[i] + csp;
-                chunk[i * 2 + 1] = g_rpNoutRR[i] + g_rpNoutSR[i] + csp;
+                chunk[i * 2 + 0] = g_rpNoutRL[i] + g_rpNoutSL[i];
+                chunk[i * 2 + 1] = g_rpNoutRR[i] + g_rpNoutSR[i];
                 if (gLfe4 != 0.0f) {
                     const float lfe = gLfe4 * lfePsyRun(2, f[3]);
                     chunk[i * 2 + 0] += lfe;
@@ -2723,9 +2719,8 @@ static void mixBlock(int idx, const float* sc, float* chunk, size_t n) {
         } else {
             for (size_t i = 0; i < n; ++i) {
                 const float* f = sc + i * kInCh;
-                const float csp = kCtrLeg3 * f[2];
-                chunk[i * 2 + 0] = gRL * f[kRearLCh] + kSurroundSplit * gRL * f[kSideLCh] + csp;
-                chunk[i * 2 + 1] = gRR * f[kRearRCh] + kSurroundSplit * gRR * f[kSideRCh] + csp;
+                chunk[i * 2 + 0] = gRL * f[kRearLCh] + kSurroundSplit * gRL * f[kSideLCh];
+                chunk[i * 2 + 1] = gRR * f[kRearRCh] + kSurroundSplit * gRR * f[kSideRCh];
                 if (gLfe4 != 0.0f) {
                     const float lfe = gLfe4 * lfePsyRun(2, f[3]);
                     chunk[i * 2 + 0] += lfe;
@@ -2823,7 +2818,7 @@ static void writeTemplate(const char* path) {
     FILE* f = fopen(path, "w");
     if (!f) return;
     fprintf(f,
-        "; twinspeak v9.13.0 config -- BIT-EXACT ASIO-strict engine: out1 = L/R + LFE fold,\n"
+        "; twinspeak v9.14.0 config -- BIT-EXACT ASIO-strict engine: out1 = L/R + LFE fold,\n"
         "; out2 = center ONLY, out3 = the rear pair ON ONE DEVICE + the v8.4.6 side\n"
         "; folds (ch5 onto the left output, ch6 onto the right; optional; an EMPTY\n"
         "; device keeps the rears silent), no resampler anywhere.\n"
@@ -2907,22 +2902,20 @@ static void writeTemplate(const char* path) {
         "; cancellation, the HRTF convolution and the content-chasing\n"
         "; mask are GONE -- nothing that combs the timbre remains, so no\n"
         "; frequency sits masked the way the XTC's notches used to.\n"
-        "; leg3 also carries a clean 9.3% copy of ch3 (center),\n"
-        "; identical on both rears: a phantom image behind the seat\n"
-        "; that keeps the separate-speaker spatial feel while the\n"
-        "; front image stays uncolored. The window also grew 96 px\n"
+        "; The window also grew 96 px\n"
         "; taller; only the body stretched, the chrome kept its offsets.\n"
-        "; v9.13.0 THE ROOM AROUND THE CENTER: the virtual center gains the\n"
-        "; small reverberation a real center speaker has -- 5.3 ms predelay\n"
-        "; (this replaces the v9.10 sparse taps, which were a 2-tap comb on\n"
-        "; the direct path; the dry path is now purely the voicing EQ)\n"
-        "; into two 3-stage allpass cascades with different delays per side,\n"
-        "; band-limited 230 Hz to 4.2 kHz, wet at -20 dB. The mid half of the\n"
-        "; tail is identical on FL/FR (the image stays at 0 degrees); the side\n"
-        "; half is added to FL and subtracted from FR, energy-balanced, so the\n"
-        "; two mains' tails are decorrelated -- the ear hears one box in the\n"
-        "; room rather than a fused phantom. The direct path stays clean; the\n"
-        "; tail rings out naturally through dialogue pauses.\n"
+        "; v9.14.0 THE CHURCH: the center's reverb is now a passive church\n"
+        "; reverb -- a 400 Hz high-pass (the nave does not re-radiate bass),\n"
+        "; a 36 ms ring after a 21.3 ms predelay (1024-sample line,\n"
+        "; 320-sample allpass loops), wet at -17 dB (slightly louder than v9.13,\n"
+        "; which was inaudible), and a 0.1 ms comb filter in place of the\n"
+        "; low-pass: notches at 5 and 15 kHz, a peak at 10 kHz -- the\n"
+        "; bright, hollow color of a hard nave. The mid half of the tail\n"
+        "; stays identical on FL/FR (the image stays at 0 degrees); the\n"
+        "; side half is added to FL and subtracted from FR, energy-\n"
+        "; balanced. The leg3 center copy (v9.12.0's 9.3% ch3 on the\n"
+        "; rears) is GONE -- it did nothing audible, so the rears play\n"
+        "; the rears and nothing else.\n"
         "\n"
         "; ALIGNMENT DELAY (v6.1): delay1_ms / delay2_ms push ONE leg's output\n"
         "; later by whole milliseconds -- a BIT-EXACT ring delay: the leg's ring\n"
@@ -5038,8 +5031,11 @@ static void guiBuildPages(HWND w) {
     note(w, COLB_X, 336,
          "empty leg2 = simulated center: mains must be a stereo pair (2.1 with the\n"
          "sub if you have one); the center plays through the rears' clean\n"
-         "recipe (voicing EQ, clean dry path) plus a small decorrelated room\n"
-         "reverb that makes it read as its own speaker in the room.\n"
+         "recipe (voicing EQ, clean dry path) plus a passive church reverb
+"
+         "(-17 dB, 400 Hz HP, 36 ms, 0.1 ms comb) that reads as its own
+"
+         "speaker in its own nave.\n"
          "empty leg3 = simulated surround + rears: the rears fold through a flat\n"
          "all-pass decorrelator (no comb coloration),\n"
          "the surround with frequency-boosted L/R phase inversion, wider than L/R alone.", 7);
@@ -7386,11 +7382,6 @@ static int engineMain(const std::string& iniPath, bool fgForce,
                "[twinspeak] route rears    : unconfigured rear leg = silent by design (empty device = empty out; the\n"
                "[twinspeak] route rears    : rears AND sides ride ONLY here)\n",
                g_cfg.gainRl, g_cfg.gainRl, g_cfg.gainRr, g_cfg.gainRr);
-    if (!g_leg[2].disabled)
-        tlog("[twinspeak] route rears    : center support ON -- ch3 (center) rides leg3 at 0.093 (9.3%%), a clean\n"
-             "                            identical L+R copy: a phantom image behind the seat that keeps the\n"
-             "                            separate-speaker spatial feel (v9.12.0) while the mains' center stays\n"
-             "                            uncolored; premium = no comb, no EQ, just gain\n");
     if (!g_leg[2].disabled && g_rplaceOn)
         tlog("[twinspeak] route rears    : rear PLACEMENT ON -- each rear runs through the behind-the-head chain\n"
              "                            (the pinna/shoulder EQ: flat low band, a 2-4 kHz body dip, a -4 dB HF shelf)\n"
@@ -7407,17 +7398,17 @@ static int engineMain(const std::string& iniPath, bool fgForce,
              "                            virtual center (v9.12.0: THE REARS' RECIPE -- the 5-band on-axis voicing,\n"
              "                            a clean direct path; the v9.1.1 crosstalk cancellation, the HRTF convolution\n"
              "                            and the content-chasing mask are GONE -- no comb, no masked frequencies;\n"
-             "                            v9.13.0 THE ROOM replaces the v9.10 sparse taps with a small reverberation\n"
-             "                            around the center -- 5.3 ms\n"
-             "                            predelay into two 3-stage allpass cascades with different delays per\n"
-             "                            side, band-limited 230 Hz - 4.2 kHz, wet at -20 dB; the mid half is\n"
-             "                            IDENTICAL on FL/FR (0 degrees) while the side half is added to FL and\n"
-             "                            subtracted from FR, energy-balanced, so the two mains' tails are\n"
-             "                            decorrelated -- the ear hears ONE box in the room, not a fused phantom)\n");
+             "                            v9.14.0 THE CHURCH: a passive church reverb around the center -- 400 Hz\n"
+             "                            high-pass, 36 ms length, wet at -17 dB (slightly louder), and a 0.1 ms\n"
+             "                            comb filter instead of the low-pass: notches at 5/15 kHz, peak at\n"
+             "                            10 kHz, the hard, hollow color of a nave. The mid half is IDENTICAL\n"
+             "                            on FL/FR (0 degrees) while the side half is added to FL and subtracted\n"
+             "                            from FR, energy-balanced, so the two mains' tails are decorrelated --\n"
+             "                            the ear hears ONE speaker in ONE nave, not a fused phantom)\n");
         tlog("[twinspeak] route out2     : TRUE CENTER voicing ON -- 5-band on-axis EQ (60 Hz +1, 450 Hz -1,\n"
              "                            low shelf 105 Hz -3, 3 kHz presence +2, 8 kHz shelf -4), then the\n"
-             "                            CLEAN direct path -- purely the voicing EQ, nothing else; the room lives\n"
-             "                            entirely in the -20 dB decorrelated tail, uncolored end to end\n");
+             "                            CLEAN direct path -- purely the voicing EQ, nothing else; the church
+lives entirely in the -17 dB comb-colored tail, uncolored end to end\n");
     } else {
         tlog("[twinspeak] route out2     : L = R = %.2f*ch3(center) ONLY -- the mask isolates ch3 for this device alone\n"
                "[twinspeak] route out2     : (out2 is NOT a clone of the program audio) + %.0f Hz @ %.2f%% keep-alive\n",
