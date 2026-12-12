@@ -414,6 +414,20 @@ struct Leg {
     bool                haveSwQpc = false;
     unsigned long long  lastLateLogMs = 0;
     std::atomic<unsigned long long> lateSwitches{0};
+    // v9.18.0 SERVED-LATE GUARD: the DAC-starvation crackle detector. A data
+    // callback that arrives only every ~T ms starves the device's own buffer
+    // once T passes the negotiated exclusive buffer depth (the engine's own
+    // banner says so: "the DAC crossed into stale audio"). The thread still
+    // heartbeats, so the 5 s silence watchdog is BLIND to this -- the log
+    // shows leg2 served every 20.78 ms against a 16.0 ms buffer for the rest
+    // of the session, with zero leg reopens. The guard: count consecutive
+    // switches whose service gap exceeds the buffer + 2 ms guard; the health
+    // loop reopens the leg when the streak proves the cadence is stuck (a
+    // single USB hiccup or scheduler wobble must NOT reopen a healthy leg).
+    std::atomic<unsigned long long> starveStreak{0};
+    std::atomic<unsigned long long> starveReopens{0};
+    std::atomic<double>            starveGapMs{0.0};
+    std::atomic<bool>              starveArm{false};
     std::atomic<bool>   yielded{false};
     size_t              prefillRemaining = 0;
     std::atomic<double> lagMs{0.0};
@@ -1695,6 +1709,35 @@ static void playCore(int idx, float* out, ma_uint32 frameCount) {
                              ? " -- the DAC crossed into stale audio"
                              : "",
                          (unsigned long long)L.lateSwitches.load(std::memory_order_relaxed));
+                }
+            }
+            // v9.18.0 SERVED-LATE GUARD (the crackle fix): a batched service
+            // gap is normal for a USB device (the S5 rides ~16 ms batches at
+            // a 5.33 ms request and stays clean -- margin >= 0); the crackle
+            // begins when the gap passes the buffer the DAC actually draws
+            // from. starveGapMs carries the negotiated exclusive buffer (from
+            // actualBufferSizeInFramesPlayback, the same field the health
+            // loop's devbuf line prints) plus a 2 ms guard; the log's failure
+            // phase sat at 20.78 ms mean vs 16.0 ms buffer, while the whole
+            // pre-failure session showed 0.1% of gaps above such a line.
+            // Every callback lands this verdict (not only "late" ones): a gap
+            // under the line RESETS the streak, so a healthy cadence never
+            // accumulates, and the counter must be atomic -- the device
+            // thread writes it, the health loop reads and reopens.
+            {
+                double starveMs = L.starveGapMs.load(std::memory_order_relaxed);
+                if (starveMs <= 0.0) {
+                    const unsigned bf = L.dev.wasapi.actualBufferSizeInFramesPlayback;
+                    starveMs = (bf ? (double)bf * 1000.0 / (double)kSampleRate
+                                   : (double)kOutPeriods * periodMs)
+                             + 2.0;
+                    L.starveGapMs.store(starveMs, std::memory_order_relaxed);
+                }
+                if (gapMs > starveMs) {
+                    L.starveStreak.fetch_add(1, std::memory_order_relaxed);
+                    L.starveArm.store(true, std::memory_order_relaxed);
+                } else {
+                    L.starveStreak.store(0, std::memory_order_relaxed);
                 }
             }
         }
@@ -7559,6 +7602,41 @@ static int engineMain(const std::string& iniPath, bool fgForce,
         const unsigned long long nowMs = GetTickCount64();
         if (!g_powerPark.load(std::memory_order_relaxed)
             && nowMs - g_bootMs > 5000) {
+            // v9.18.0 SERVED-LATE GUARD: reopen a leg whose thread is ALIVE
+            // but whose service cadence starves the DAC. The silence watchdog
+            // below only fires when the thread is DEAD for 5 s; the field log
+            // shows the crackle phase has a live, heartbeating thread served
+            // every ~20.8 ms against a 16.0 ms buffer -- nothing ever fires.
+            // Five consecutive bad switches at the S5's ~16 ms cadence is
+            // about 80 ms of proven stale-audio serving: far past any chance
+            // jitter, short enough to cut the crackle within a second. The
+            // reopen itself is the same fresh-open the silence path uses, so
+            // the starved cadence (and the DAC) is re-initialized; the
+            // 10 s cooldown prevents a flap loop against a device that simply
+            // cannot be served on schedule.
+            static unsigned long long lastStarveMs[4] = { 0, 0, 0, 0 };
+            for (int oi = 0; oi < 4; ++oi) {
+                const int i = (oi == 0) ? 1 : (oi == 1) ? 0 : oi;
+                Leg& S = g_leg[i];
+                if (S.disabled || S.yielded.load(std::memory_order_relaxed)) continue;
+                if (!S.starveArm.load(std::memory_order_relaxed)) continue;
+                const unsigned long long streak = S.starveStreak.load(std::memory_order_relaxed);
+                if (streak < 5) continue;
+                if (nowMs - lastStarveMs[i] < 10000) continue;
+                lastStarveMs[i] = nowMs;
+                S.starveStreak.store(0, std::memory_order_relaxed);
+                S.starveReopens.fetch_add(1, std::memory_order_relaxed);
+                tlog("[twinspeak] leg%d STARVE   : %llu consecutive data switches served past the device\n"
+                     "                            buffer (gap %.1f ms threshold) -- the DAC is being fed stale\n"
+                     "                            audio while the thread heartbeats. Reopening the device\n"
+                     "                            fresh to re-pace the service cadence (v9.18.0; the silence\n"
+                     "                            watchdog below cannot see this failure).\n",
+                     i + 1, streak, S.starveGapMs.load(std::memory_order_relaxed));
+                tryRestartLeg(i, &ctx, kOutPeriodFrames,
+                              "data switches served past the device buffer (DAC starvation)");
+                S.starveGapMs.store(0.0, std::memory_order_relaxed);
+                S.starveArm.store(false, std::memory_order_relaxed);
+            }
             for (int oi = 0; oi < 4; ++oi) {
                 const int i = (oi == 0) ? 1 : (oi == 1) ? 0 : oi;
                 Leg& W = g_leg[i];
