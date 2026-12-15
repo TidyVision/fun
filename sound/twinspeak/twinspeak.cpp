@@ -56,7 +56,7 @@
 #include <cstdarg>
 #include <objbase.h>
 #include <avrt.h>
-#define TWS_VERSION "9.19.0"
+#define TWS_VERSION "9.20.0"
 #include <propsys.h>
 #include <propidl.h>
 #include <mmdeviceapi.h>
@@ -2929,7 +2929,9 @@ static void writeTemplate(const char* path) {
         "; v8.3.0: volume_follow, drift_correct_ms, drift_interval_ms and\n"
         "; deep_resync_min joined them -- hardcoded from the fielded ini\n"
         "; (on / 5 / 5000 / 30). The knobs that are left: the delays + the\n"
-        "; rear offsets below, the gains, the EQ and the chime.\n"
+        "; rear offsets below, the gains, the EQ and the chime. v9.20.0:\n"
+        "; deep_resync_min is parsed again (center deep-resync minutes; 0 = off;\n"
+        "; default 30) -- the other three stay hardcoded.\n"
         "; v8.4.0: lfe_fold joined them too -- the fold is the confirmed\n"
         "; routing, built in; gain_lfe below still scales it. v8.4.0 also\n"
         "; adds THE REAR LEGS: output_device3, offset3_ms and gain_rl/gain_rr\n"
@@ -3300,8 +3302,9 @@ static void writeTemplate(const char* path) {
         ";   * the ledger sees the HOST pipeline only -- anything below the USB\n"
         ";     packetizer (the S5's own receiver FIFO / amp silicon) is\n"
         ";     invisible. If the drift column stays flat while your ears hear\n"
-        ";     drift, the offset is device silicon and no host trigger exists --\n"
-        ";     the log then proves exactly that.\n"
+        ";     drift, the offset is device silicon; the scheduled center deep\n"
+        ";     resync re-primes it every deep_resync_min minutes (no meter sees\n"
+        ";     it).\n"
         "; v6.6.8: drift_guard is part of the engine now -- ALWAYS ON (the\n"
         "; ledger + the drift column were never optional anyway).\n"
         "; v8.3.0: drift_correct_ms is RETIRED with the key -- hardcoded\n"
@@ -3363,6 +3366,8 @@ static void writeTemplate(const char* path) {
         "; there played a permanent delayed copy of the stream (the\n"
         "; loopback-sounding echo only a reset cleared). The leg now\n"
         "; resumes at the freshest capture, its delay calibration intact.\n"
+        "; v9.20.0: the timer is live again; deep_resync_min is parsed (default\n"
+        "; 30, 0 = off) and the scheduled reopen is silent.\n"
         "\n"
         "; POWER GUARD (v6.5.2) -- sleep / Modern-Standby survival. Field log\n"
         "; (Lenovo M720Q): after sleep the S5's stream consumed ~42%% of the\n"
@@ -3469,7 +3474,6 @@ static bool loadIni(const char* path) {
                  key == "volume_follow"    ||
                  key == "drift_correct_ms" ||
                  key == "drift_interval_ms"||
-                 key == "deep_resync_min"  ||
                  key == "ks_period_frames" ||
                  key == "ks_periods"       ||
                  key == "backend1"         ||
@@ -3513,6 +3517,10 @@ static bool loadIni(const char* path) {
             else if (t == "_freq") g_cfg.eqSlotF[n]  = (float)atof(val.c_str());
             else if (t == "_gain") g_cfg.eqSlotG[n]  = (float)atof(val.c_str());
             else if (t == "_q")    g_cfg.eqSlotQ[n]  = (float)atof(val.c_str());
+        }
+        else if (key == "deep_resync_min") {
+            const int m = atoi(val.c_str());
+            g_cfg.deepResyncMin = (m > 0) ? (unsigned)m : 0;
         }
         else if (key == "delay1_ms")      g_cfg.delay1Ms = (float)atof(val.c_str());
         else if (key == "delay2_ms")      g_cfg.delay2Ms = (float)atof(val.c_str());
@@ -3797,6 +3805,7 @@ static bool initLegDevice(int idx, ma_context* ctx, const ma_device_id* id,
     L.pktBypass   = 0;
     L.pktLastTrimLogMs = 0;
     L.pktBiasPpm  = 0.0;
+    L.pktDepthEma  = -1.0;
     L.pktDepthEma2 = -1.0;
     L.pktPiI      = 0.0;
     L.pktAppliedPpm = 0.0;
@@ -3817,14 +3826,15 @@ static void landReopenedRing(int idx) {
     Leg& L = g_leg[idx];
     const long long have = (long long)L.raw.count();
     const int ref = audioClockRef();
+    const long long floorFr = g_cfg.packetMode ? (long long)kPktFloorFr : 0;
     long long rRef = (ref >= 0 && idx != ref)
         ? ((long long)g_leg[ref].raw.count() - (long long)g_leg[ref].delayFrames)
         : 0;
     long long want = ((ref >= 0 && idx != ref)
                           ? (rRef + (long long)L.delayFrames)
-                          : ((long long)L.delayFrames + (long long)L.anchorFrames));
-    if (want < (long long)L.delayFrames + (long long)L.anchorFrames)
-        want = (long long)L.delayFrames + (long long)L.anchorFrames;
+                          : ((long long)L.delayFrames + (long long)L.anchorFrames + floorFr));
+    if (want < (long long)L.delayFrames + (long long)L.anchorFrames + floorFr)
+        want = (long long)L.delayFrames + (long long)L.anchorFrames + floorFr;
     if (have > want)
         L.raw.discardOldest((size_t)(have - want));
     if (idx == 0) {
@@ -3842,7 +3852,8 @@ static void landReopenedRing(int idx) {
     L.parkFadeOut  = 0;
 }
 static bool tryRestartLeg(int idx, ma_context* ctx, ma_uint32 periodFrames,
-                          const char* why = "device thread silent > 5 s") {
+                          const char* why = "device thread silent > 5 s",
+                          bool chime = true) {
     Leg& L = g_leg[idx];
     if (L.disabled) return false;
     static unsigned long long lastLog[4] = { 0, 0, 0, 0 };
@@ -3887,7 +3898,7 @@ static bool tryRestartLeg(int idx, ma_context* ctx, ma_uint32 periodFrames,
     }
     tlog( "[twinspeak] leg%d WATCHDOG : reopened \"%s\" (%s)\n",
             idx + 1, nm.c_str(), L.isExclusive ? "exclusive" : "shared");
-    if (idx == 1) armChime(false);
+    if (idx == 1 && chime) armChime(false);
     return true;
 }
 static bool tryRestartCap(ma_context* ctx) {
@@ -7104,6 +7115,7 @@ static int engineMain(const std::string& iniPath, bool fgForce,
     L.holdValid    = false;
     for (int c = 0; c < kOutCh1; ++c) L.lastOut[c] = 0.0f;
         L.pktBiasPpm   = 0.0;
+        L.pktDepthEma  = -1.0;
         L.pktDepthEma2 = -1.0;
         L.pktPiI       = 0.0;
         L.pktAppliedPpm = 0.0;
@@ -7371,6 +7383,15 @@ static int engineMain(const std::string& iniPath, bool fgForce,
            "                            sync above; v8.4.11: the warden bite corrects creep, never accepts it);\n"
            "                            the cable clock itself stays measurement-only.\n",
            g_cfg.driftGuard ? "ON" : "observe-only (drift_guard = off)", g_cfg.driftCorrectMs);
+    if (g_cfg.deepResyncMin > 0)
+        tlog("[twinspeak] deep resync  : ON -- the center leg (leg2) is reopened fresh every %u min\n"
+             "                            to re-prime the S5's own below-packetizer buffer (the host ring\n"
+             "                            can look normal); the raw backlog is trimmed to the freshest\n"
+             "                            capture, the delay calibration holds, the warden re-arms in\n"
+             "                            ~9 s, and the scheduled reopen is silent.\n",
+             g_cfg.deepResyncMin);
+    else
+        tlog("[twinspeak] deep resync  : OFF (deep_resync_min = 0)\n");
     tlog("[twinspeak] power guard   : %s -- suspend parks the legs, resume rebuilds only what DIED\n"
            "                            (v9.6.0: a capture or leg whose heartbeat survived the sleep is\n"
            "                            live -- no rebuild, no gap), and any leg consuming beyond +-10%%\n"
@@ -7605,7 +7626,8 @@ static int engineMain(const std::string& iniPath, bool fgForce,
     unsigned sec = 0;
     int hintStreak = 0;
     long prevDom = 0;
-    unsigned long long deepLastMs = 0;
+    unsigned long long deepLastMs = g_bootMs;
+    unsigned long long deepSeenReopenMs = g_leg[1].lastReopenMs;
     while (g_run.load()) {
         Sleep(1000);
         ++sec;
@@ -7801,6 +7823,39 @@ static int engineMain(const std::string& iniPath, bool fgForce,
             wardenStreak = 0; hintStreak = 0; prevDom = 0;
             for (int k = 0; k < 4; ++k) colStreak[k] = 0;
         }
+        // v9.20.0 DEEP RESYNC: the S5's own layer (endpoint FIFO + amp
+        // silicon) can deepen silently over a long session while the host
+        // ring stays at the 20 ms target -- no host meter can see it. The
+        // scheduled fresh reopen re-primes that layer; landReopenedRing
+        // discards the raw backlog to the freshest capture (the delay
+        // calibration holds) and the drift warden re-arms ~9 s later.
+        // The v9.19.0 fast drain stays for host-side excess; this timer
+        // covers the below-packetizer layer the fast drain cannot see.
+        if (g_powerPark.load(std::memory_order_relaxed)
+            || g_stopSilence.load(std::memory_order_relaxed)) {
+            deepLastMs = nowMs;
+        } else if (g_cfg.deepResyncMin > 0) {
+            Leg& CL = g_leg[1];
+            if (CL.disabled || CL.yielded.load(std::memory_order_relaxed)) {
+                deepLastMs = nowMs;
+            } else {
+                if (CL.lastReopenMs != deepSeenReopenMs) {
+                    deepSeenReopenMs = CL.lastReopenMs;
+                    deepLastMs = nowMs;
+                }
+                if (nowMs - deepLastMs >=
+                    (unsigned long long)g_cfg.deepResyncMin * 60000ull) {
+                    deepLastMs = nowMs;
+                    tlog("[twinspeak] leg2 DEEP    : %u min timer -- reopening the center leg to re-prime\n"
+                         "                            the S5's own buffer (independent of the host ring; the\n"
+                         "                            warden re-arms in ~9 s, the delay calibration holds)\n",
+                         g_cfg.deepResyncMin);
+                    tryRestartLeg(1, &ctx, kOutPeriodFrames,
+                                  "scheduled deep resync -- re-prime the S5's own buffer",
+                                  false);
+                }
+            }
+        }
         if (g_cfg.powerGuard && !g_powerPark.load(std::memory_order_relaxed)
             && nowMs - g_bootMs > 30000) {
             int li = -1;
@@ -7835,16 +7890,20 @@ static int engineMain(const std::string& iniPath, bool fgForce,
                                  "                            was stale against the reopened path). Corrections fire when the drift\n"
                                  "                            leaves it by >= %.0f ms for %u s; 'err' is that distance live. If the\n"
                                  "                            ears still hear drift on a FLAT drift column, the offset lives BELOW\n"
-                                 "                            the USB packetizer (device silicon) -- no host trigger exists.\n\n",
-                                 driftBase, g_cfg.driftCorrectMs, kWardenStreakNeeded);
+                                 "                            the USB packetizer (device silicon); the scheduled center deep resync\n"
+                                 "                            re-primes it every %u min (no meter can see it).\n\n",
+                                 driftBase, g_cfg.driftCorrectMs, kWardenStreakNeeded,
+                                 g_cfg.deepResyncMin);
                         else
                             tlog("\n[twinspeak] drift warden : baseline calibrated at %+.1f ms (clock-level offset --\n"
                                  "                            the delay1_ms/delay2_ms knobs are compensated out since v9.6.3).\n"
                                  "                            Corrections fire when the drift leaves it by >= %.0f ms for %u s;\n"
                                  "                            the health line's 'err' column is that distance live. A flat drift\n"
                                  "                            column with audible drift = the offset lives BELOW the USB\n"
-                                 "                            packetizer (device silicon).\n\n",
-                                 driftBase, g_cfg.driftCorrectMs, kWardenStreakNeeded);
+                                 "                            packetizer (device silicon); the scheduled center deep resync\n"
+                                 "                            re-primes it every %u min.\n\n",
+                                 driftBase, g_cfg.driftCorrectMs, kWardenStreakNeeded,
+                                 g_cfg.deepResyncMin);
                         driftRecal = false;
                     }
                 }
