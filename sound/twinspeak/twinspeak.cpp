@@ -56,7 +56,7 @@
 #include <cstdarg>
 #include <objbase.h>
 #include <avrt.h>
-#define TWS_VERSION "9.17.0"
+#define TWS_VERSION "9.19.0"
 #include <propsys.h>
 #include <propidl.h>
 #include <mmdeviceapi.h>
@@ -112,6 +112,19 @@ static constexpr double  kPktSlewThr  = 150.0;
 static constexpr long    kSteerMaxFr   = 240;
 static constexpr long    kSteerDeadFr  = 16;
 static constexpr unsigned kSteerSettleMs = 2000;
+// v9.19.0 THE 20 MS DELAY LOCK: the packet servo holds the ring at
+// delay + anchor + floor (~20 ms above the delay prefill), but a late
+// output callback or a capture gap can leave it 10-40 ms deeper. The
+// servo's <= 0.4% trim then needs many seconds to drain that, so the
+// delay audibly rises and stays high. A large, persistent excess is now
+// dropped in one bit-exact skip (oldest-first, the same ledger advance
+// as the warden bite) with a 2 ms crossfade, so the delay returns to the
+// 20 ms target at once. The base target is UNCHANGED -- this only removes
+// the transient excess; the servo keeps owning the steady clock trim.
+static constexpr long     kFastDrainThreshFr   = 384;  // 8.0 ms over target
+static constexpr unsigned kFastDrainHoldMs     = 500;  // must persist this long
+static constexpr unsigned kFastDrainCooldownMs = 2000; // one skip per 2 s max
+static constexpr unsigned kFastDrainFadeFr     = 96;   // 2.0 ms crossfade
 static constexpr double kKneeThresh   = 0.95;
 static constexpr int kRtLogLines = 32;
 static constexpr int kRtLogLen   = 200;
@@ -391,6 +404,9 @@ struct Leg {
     double              steerErrEma = 0.0;
     long long           pktLastPerr = 0;
     bool                pktSteerReset = false;
+    unsigned long long  fastDrainSinceMs = 0;
+    unsigned long long  lastFastDrainMs  = 0;
+    unsigned            fastDrainFade    = 0;
     size_t              reopenFadeFr = 0;
     size_t              parkFadeOut   = 0;
     bool                wasYieldedFade = false;
@@ -1316,6 +1332,45 @@ static inline void pktRetrack(Leg& L, const float* sc, size_t k) {
     L.pktPhase = 0.0;
     L.pktHaveHist = true;
 }
+static bool fastDrainRing(int idx, Leg& L) {
+    if (!g_cfg.packetMode || L.prefillRemaining != 0
+        || L.yielded.load(std::memory_order_relaxed)
+        || L.parkFadeOut != 0 || L.reopenFadeFr != 0) return false;
+    const unsigned long long nowMs = GetTickCount64();
+    const long long nominal = (long long)L.delayFrames
+                            + (long long)L.anchorFrames
+                            + (long long)kPktFloorFr;
+    const long long depth = (long long)(L.pktDepthEma + 0.5);
+    const long long excess = depth - nominal;
+    const long long actual = (long long)L.raw.count();
+    const long long over = actual - nominal;
+    if (excess <= (long long)kFastDrainThreshFr || over <= 0
+        || nowMs - L.lastFastDrainMs < kFastDrainCooldownMs) {
+        L.fastDrainSinceMs = 0;
+        return false;
+    }
+    if (L.fastDrainSinceMs == 0) {
+        L.fastDrainSinceMs = nowMs;
+        return false;
+    }
+    if (nowMs - L.fastDrainSinceMs < kFastDrainHoldMs) return false;
+    const size_t dropped = L.raw.discardOldest((size_t)over);
+    L.fastDrainSinceMs = 0;
+    if (!dropped) return false;
+    L.fastDrainFade = kFastDrainFadeFr;
+    L.pktDepthEma  = (double)L.raw.count();
+    L.pktDepthEma2 = (double)L.raw.count();
+    L.pktPiI = 0.0;
+    L.pktAppliedPpm = 0.0;
+    L.pktSteerFr = 0;
+    L.steerErrEma = 0.0;
+    L.pktSteerReset = true;
+    L.lastFastDrainMs = nowMs;
+    rtlog("[twinspeak] fast drain  : leg%d ring %lld fr over target -- dropped %llu fr (%.1f ms)\n",
+          idx + 1, over, (unsigned long long)dropped,
+          (double)dropped * 1000.0 / (double)kSampleRate);
+    return true;
+}
 static void bufferSwitchFill(int idx, float* out, size_t frameCount) {
     Leg& L = g_leg[idx];
     if (g_stopSilence.load(std::memory_order_relaxed)) {
@@ -1338,6 +1393,7 @@ static void bufferSwitchFill(int idx, float* out, size_t frameCount) {
     float* sc = L.scratch.data();
     size_t done = 0;
     const bool pktOn = g_cfg.packetMode;
+    if (pktOn) fastDrainRing(idx, L);
     size_t padFr = pktOn ? (size_t)0 : masterDepthGuard(L, frameCount);
     if (!pktOn && idx != 0) {
         const size_t servoPad = syncToFirst(idx, L, frameCount);
@@ -1610,6 +1666,16 @@ static void bufferSwitchFill(int idx, float* out, size_t frameCount) {
                 memcpy(out + i * L.outCh, L.lastOut, L.outCh * sizeof(float));
             L.holdFills += frameCount;
         }
+    }
+    if (L.fastDrainFade && frameCount) {
+        const size_t nfade = (L.fastDrainFade < frameCount) ? L.fastDrainFade : frameCount;
+        for (size_t i = 0; i < nfade; ++i) {
+            const float g = (float)i / (float)kFastDrainFadeFr;
+            float* o = out + i * L.outCh;
+            for (int c = 0; c < L.outCh; ++c)
+                o[c] = L.lastOut[c] * (1.0f - g) + o[c] * g;
+        }
+        L.fastDrainFade = (L.fastDrainFade > nfade) ? (L.fastDrainFade - nfade) : 0;
     }
     if (pktOn && done > 0) {
         const float* src = out + (done - 1) * L.outCh;
@@ -3739,6 +3805,9 @@ static bool initLegDevice(int idx, ma_context* ctx, const ma_device_id* id,
     L.pktLastPerr = 0;
     L.pktSteerReset = false;
     L.pktSteerFr = 0;
+    L.fastDrainSinceMs = 0;
+    L.lastFastDrainMs  = 0;
+    L.fastDrainFade    = 0;
     L.isExclusive = wantExcl;
     L.id = *id;
     legUpdateServoTuning(idx);
@@ -7025,6 +7094,9 @@ static int engineMain(const std::string& iniPath, bool fgForce,
         L.biteForced   = false;
     L.pktSteerFr   = 0;
     L.lastSteerMs  = 0;
+    L.fastDrainSinceMs = 0;
+    L.lastFastDrainMs  = 0;
+    L.fastDrainFade    = 0;
     L.parkFadeOut  = 0;
     L.wasYieldedFade = false;
     L.reopenFadeFr = 0;
