@@ -1115,12 +1115,48 @@ static size_t pktResample(Leg& L, const float* sc, size_t n, float* dst8, size_t
         const double h01 = -2.0*t3 + 3.0*t2;
         const double h11 =        t3 -       t2;
         float* o = dst8 + j * (size_t)kInCh;
+#if TS_HAVE_SSE2
+        // Four channels per SSE2 double vector, same operation order as the
+        // scalar loop so every sample stays bit-exact.
+        {
+            const __m128d vh00 = _mm_set1_pd(h00), vh10 = _mm_set1_pd(h10);
+            const __m128d vh01 = _mm_set1_pd(h01), vh11 = _mm_set1_pd(h11);
+            const __m128d vhalf = _mm_set1_pd(0.5);
+            for (int cb = 0; cb + 4 <= kInCh; cb += 4) {
+                const __m128 f0 = _mm_loadu_ps(kn[0] + cb);
+                const __m128 f1 = _mm_loadu_ps(kn[1] + cb);
+                const __m128 f2 = _mm_loadu_ps(kn[2] + cb);
+                const __m128 f3 = _mm_loadu_ps(kn[3] + cb);
+                // (float - float) first, then promote: the scalar source
+                // does the difference in float and the * 0.5 in double.
+                const __m128 fd1 = _mm_sub_ps(f2, f0);
+                const __m128 fd2 = _mm_sub_ps(f3, f1);
+                for (int h = 0; h < 2; ++h) {
+                    const __m128d k1 = _mm_cvtps_pd(h ? _mm_movehl_ps(f1, f1) : f1);
+                    const __m128d k2 = _mm_cvtps_pd(h ? _mm_movehl_ps(f2, f2) : f2);
+                    const __m128d m1 = _mm_mul_pd(_mm_cvtps_pd(h ? _mm_movehl_ps(fd1, fd1) : fd1), vhalf);
+                    const __m128d m2 = _mm_mul_pd(_mm_cvtps_pd(h ? _mm_movehl_ps(fd2, fd2) : fd2), vhalf);
+                    __m128d acc = _mm_add_pd(_mm_mul_pd(vh00, k1), _mm_mul_pd(vh10, m1));
+                    acc = _mm_add_pd(acc, _mm_mul_pd(vh01, k2));
+                    acc = _mm_add_pd(acc, _mm_mul_pd(vh11, m2));
+                    _mm_storel_epi64((__m128i*)(o + cb + 2 * h), _mm_castps_si128(_mm_cvtpd_ps(acc)));
+                }
+            }
+            for (int c = kInCh & ~3; c < kInCh; ++c) {
+                const double p1 = kn[1][c], p2 = kn[2][c];
+                const double m1 = (kn[2][c] - kn[0][c]) * 0.5;
+                const double m2 = (kn[3][c] - kn[1][c]) * 0.5;
+                o[c] = (float)(h00 * p1 + h10 * m1 + h01 * p2 + h11 * m2);
+            }
+        }
+#else
         for (int c = 0; c < kInCh; ++c) {
             const double p1 = kn[1][c], p2 = kn[2][c];
             const double m1 = (kn[2][c] - kn[0][c]) * 0.5;
             const double m2 = (kn[3][c] - kn[1][c]) * 0.5;
             o[c] = (float)(h00 * p1 + h10 * m1 + h01 * p2 + h11 * m2);
         }
+#endif
         s += ratio;
         ++j;
     }
@@ -1399,6 +1435,7 @@ static void bufferSwitchFill(int idx, float* out, size_t frameCount) {
             if (idx == 0) { lfePsyFlushZ(0); rearDecFlushZ(); rearPlaceFoldFlushZ(); centerVirtualFlushZ(); }
             if (idx == 2) rearPlaceNativeFlushZ();
             if (idx < 3) tsMicCalReset(g_legCalEq[idx]);
+            if (idx == 0 && g_rearFold) tsMicCalReset(g_legCalEq[2]);
         } else {
             mixBlock(idx, mixSrc, dst, produced);
 
@@ -1706,16 +1743,19 @@ static void lfePsyInit() {
     }
     for (int l = 0; l < 3; ++l) { g_lfe.st[l].z1 = 0.0f; g_lfe.st[l].z2 = 0.0f; }
 }
-static inline float lfePsyRun(const int leg, const float x) {
+static inline float lfePsyRunF(LfePsy& f, const int leg, const float x) {
     float y = x;
-    LfePsyChain& c = g_lfe.st[leg];
+    LfePsyChain& c = f.st[leg];
     for (int s = 0; s < 5; ++s) {
-        const float t = g_lfe.b0[s] * y + c.z1;
-        c.z1 = g_lfe.b1[s] * y - g_lfe.a1[s] * t + c.z2;
-        c.z2 = g_lfe.b2[s] * y - g_lfe.a2[s] * t;
+        const float t = f.b0[s] * y + c.z1;
+        c.z1 = f.b1[s] * y - f.a1[s] * t + c.z2;
+        c.z2 = f.b2[s] * y - f.a2[s] * t;
         y = t;
     }
     return y;
+}
+static inline float lfePsyRun(const int leg, const float x) {
+    return lfePsyRunF(g_lfe, leg, x);
 }
 static inline void lfePsyFlushZ(const int leg) {
     g_lfe.st[leg].z1 = 0.0f;
@@ -1910,52 +1950,92 @@ static inline float rearArmChain(const float x, const float* cb0, const float* c
     }
     return y;
 }
-static inline void rearArmRun(const float* myIn, const float* otherIn, float* y, const size_t n,
-                              RearArm& a, const bool rear)
+template <bool Rear>
+static inline void rearArmRunT(const float* myIn, const float* otherIn, float* y, const size_t n,
+                               RearArm& a)
 {
-    const int   dInt  = rear ? kRearXInt   : kSideXInt;
-    const float dFrac = rear ? kRearXFrac  : kSideXFrac;
-    const float xGain = rear ? kRearXGain  : kSideXGain;
-    const int   r1    = rear ? kRearRoomD1 : kSideRoomD1;
-    const int   r2    = rear ? kRearRoomD2 : kSideRoomD2;
-    const float g1    = rear ? kRearRoomG1 : kSideRoomG1;
-    const float g2    = rear ? kRearRoomG2 : kSideRoomG2;
-    const int   clen  = rear ? 5 : 2;
-    const float* cb0  = rear ? g_rpc.rb0 : g_rpc.sb0;
-    const float* cb1  = rear ? g_rpc.rb1 : g_rpc.sb1;
-    const float* cb2  = rear ? g_rpc.rb2 : g_rpc.sb2;
-    const float* ca1  = rear ? g_rpc.ra1 : g_rpc.sa1;
-    const float* ca2  = rear ? g_rpc.ra2 : g_rpc.sa2;
-    const float  h0   = rear ? g_rpc.xh0 : g_rpc.xs0;
-    const float  h1   = rear ? g_rpc.xh1 : g_rpc.xs1;
-    const float  h2   = rear ? g_rpc.xh2 : g_rpc.xs2;
-    const float  ha1  = rear ? g_rpc.xha1 : g_rpc.xsa1;
-    const float  ha2  = rear ? g_rpc.xha2 : g_rpc.xsa2;
+    constexpr int   dInt  = Rear ? kRearXInt   : kSideXInt;
+    constexpr float dFrac = Rear ? kRearXFrac  : kSideXFrac;
+    constexpr float xGain = Rear ? kRearXGain  : kSideXGain;
+    constexpr int   r1    = Rear ? kRearRoomD1 : kSideRoomD1;
+    constexpr int   r2    = Rear ? kRearRoomD2 : kSideRoomD2;
+    constexpr float g1    = Rear ? kRearRoomG1 : kSideRoomG1;
+    constexpr float g2    = Rear ? kRearRoomG2 : kSideRoomG2;
+    constexpr int   clen  = Rear ? 5 : 2;
+    // Every coefficient and filter state lives in locals for the whole
+    // block -- no per-sample global reloads, fixed-length unrolling.
+    float lb0[5] = {}, lb1[5] = {}, lb2[5] = {}, la1[5] = {}, la2[5] = {};
+    float z1[5] = {}, z2[5] = {};
+    {
+        const float* cb0  = Rear ? g_rpc.rb0 : g_rpc.sb0;
+        const float* cb1  = Rear ? g_rpc.rb1 : g_rpc.sb1;
+        const float* cb2  = Rear ? g_rpc.rb2 : g_rpc.sb2;
+        const float* ca1  = Rear ? g_rpc.ra1 : g_rpc.sa1;
+        const float* ca2  = Rear ? g_rpc.ra2 : g_rpc.sa2;
+        for (int s = 0; s < clen; ++s) {
+            lb0[s] = cb0[s]; lb1[s] = cb1[s]; lb2[s] = cb2[s];
+            la1[s] = ca1[s]; la2[s] = ca2[s];
+            z1[s]  = a.cz1[s]; z2[s] = a.cz2[s];
+        }
+    }
+    const float  h0   = Rear ? g_rpc.xh0 : g_rpc.xs0;
+    const float  h1   = Rear ? g_rpc.xh1 : g_rpc.xs1;
+    const float  h2   = Rear ? g_rpc.xh2 : g_rpc.xs2;
+    const float  ha1  = Rear ? g_rpc.xha1 : g_rpc.xsa1;
+    const float  ha2  = Rear ? g_rpc.xha2 : g_rpc.xsa2;
+    const float  a10  = g_rpc.a10, a11 = g_rpc.a11, a12 = g_rpc.a12;
+    const float  a1a1 = g_rpc.a1a1, a1a2 = g_rpc.a1a2;
+    const float  a20  = g_rpc.a20, a21 = g_rpc.a21, a22 = g_rpc.a22;
+    const float  a2a1 = g_rpc.a2a1, a2a2 = g_rpc.a2a2;
+    int xidx    = a.xidx;
+    int roomIdx = a.roomIdx;
+    float az10 = a.az1[0], az20 = a.az2[0];
+    float az11 = a.az1[1], az21 = a.az2[1];
+    float hz1  = a.hz1, hz2 = a.hz2;
     for (size_t i = 0; i < n; ++i) {
-        const int xi = a.xidx;
+        const int xi = xidx;
         const int q0 = (xi + 64 - dInt) & 63;
         const int q1 = (xi + 64 - dInt - 1) & 63;
         const float xd = (1.0f - dFrac) * a.xo[q0] + dFrac * a.xo[q1];
-        a.x[xi]  = myIn[i];
+        const float inL = myIn[i];
+        a.x[xi]  = inL;
         a.xo[xi] = otherIn[i];
-        a.xidx   = (xi + 1) & 63;
-        const int ri = a.roomIdx;
+        xidx     = (xi + 1) & 63;
+        const int ri = roomIdx;
         const float t1 = a.room[(ri + 512 - r1) & 511];
         const float t2 = a.room[(ri + 512 - r2) & 511];
-        const float e  = rearArmChain(myIn[i], cb0, cb1, cb2, ca1, ca2, a.cz1, a.cz2, clen);
+        float e = inL;
+        for (int s = 0; s < clen; ++s) {
+            const float t = lb0[s] * e + z1[s];
+            z1[s] = lb1[s] * e - la1[s] * t + z2[s];
+            z2[s] = lb2[s] * e - la2[s] * t;
+            e = t;
+        }
         a.room[ri] = e;
-        a.roomIdx  = (ri + 1) & 511;
-        const float l1 = g_rpc.a10 * t1 + a.az1[0];
-        a.az1[0] = g_rpc.a11 * t1 - g_rpc.a1a1 * l1 + a.az2[0];
-        a.az2[0] = g_rpc.a12 * t1 - g_rpc.a1a2 * l1;
-        const float l2 = g_rpc.a20 * t2 + a.az1[1];
-        a.az1[1] = g_rpc.a21 * t2 - g_rpc.a2a1 * l2 + a.az2[1];
-        a.az2[1] = g_rpc.a22 * t2 - g_rpc.a2a2 * l2;
-        const float xc = h0 * xd + a.hz1;
-        a.hz1 = h1 * xd - ha1 * xc + a.hz2;
-        a.hz2 = h2 * xd - ha2 * xc;
+        roomIdx    = (ri + 1) & 511;
+        const float l1 = a10 * t1 + az10;
+        az10 = a11 * t1 - a1a1 * l1 + az20;
+        az20 = a12 * t1 - a1a2 * l1;
+        const float l2 = a20 * t2 + az11;
+        az11 = a21 * t2 - a2a1 * l2 + az21;
+        az21 = a22 * t2 - a2a2 * l2;
+        const float xc = h0 * xd + hz1;
+        hz1 = h1 * xd - ha1 * xc + hz2;
+        hz2 = h2 * xd - ha2 * xc;
         y[i] = e + g1 * l1 + g2 * l2 + xGain * xc;
     }
+    a.xidx    = xidx;
+    a.roomIdx = roomIdx;
+    a.az1[0] = az10; a.az2[0] = az20;
+    a.az1[1] = az11; a.az2[1] = az21;
+    a.hz1 = hz1; a.hz2 = hz2;
+    for (int s = 0; s < clen; ++s) { a.cz1[s] = z1[s]; a.cz2[s] = z2[s]; }
+}
+static inline void rearArmRun(const float* myIn, const float* otherIn, float* y, const size_t n,
+                              RearArm& a, const bool rear)
+{
+    if (rear) rearArmRunT<true>(myIn, otherIn, y, n, a);
+    else      rearArmRunT<false>(myIn, otherIn, y, n, a);
 }
 static void rearArmPair(RearPlace& st, float* outRL, float* outRR, float* outSL, float* outSR,
                         const float* inRL, const float* inRR, const float* inS5, const float* inS6,
@@ -2019,6 +2099,15 @@ struct CvcWetHi {
     float lb0 = 1.0f, lb1 = 0.0f, lb2 = 0.0f, la1 = 0.0f, la2 = 0.0f;
 };
 static CvcWetHi g_cvch;
+struct CvcCoefs {
+    CvcVoice voice;
+    CvcWet   wet;
+    CvcXo    xo;
+    CvcWetHi wetHi;
+};
+static void cvCoefsSnapshot(CvcCoefs& co) {
+    co.voice = g_cvq; co.wet = g_cvcw; co.xo = g_cvxo; co.wetHi = g_cvch;
+}
 static void centerVoicingInit()
 {
     struct Spec { int type; double f, q, g; };
@@ -2111,35 +2200,40 @@ static void centerVirtualInit()
          "                            speaker in ONE nave. The comb filter is GONE: its notches never\n"
          "                            read as a room\n");
 }
-static inline float cvRun(const float x, CenterVirtual& cv, float& sOut)
+static inline float cvRun(const float x, CenterVirtual& cv, float& sOut, const CvcCoefs& co)
 {
-
-    float hpA = g_cvxo.hp0 * x + cv.xhz[0];
-    cv.xhz[0] = g_cvxo.hp1 * x - g_cvxo.ha1 * hpA + cv.xhz[1];
-    cv.xhz[1] = g_cvxo.hp2 * x - g_cvxo.ha2 * hpA;
-    const float sat = g_cvxo.hp0 * hpA + cv.xhz[2];
-    cv.xhz[2] = g_cvxo.hp1 * hpA - g_cvxo.ha1 * sat + cv.xhz[3];
-    cv.xhz[3] = g_cvxo.hp2 * hpA - g_cvxo.ha2 * sat;
-    float lpA = g_cvxo.lp0 * x + cv.xlz[0];
-    cv.xlz[0] = g_cvxo.lp1 * x - g_cvxo.la1 * lpA + cv.xlz[1];
-    cv.xlz[1] = g_cvxo.lp2 * x - g_cvxo.la2 * lpA;
-    const float bass = g_cvxo.lp0 * lpA + cv.xlz[2];
-    cv.xlz[2] = g_cvxo.lp1 * lpA - g_cvxo.la1 * bass + cv.xlz[3];
-    cv.xlz[3] = g_cvxo.lp2 * lpA - g_cvxo.la2 * bass;
-    const float dry = rearArmChain(sat, g_cvq.b0, g_cvq.b1, g_cvq.b2, g_cvq.a1, g_cvq.a2, cv.vz1, cv.vz2, 5);
+    // All coefficients come in via the block-local snapshot `co`, so the
+    // per-sample chain never reloads the globals.
+    const CvcXo& xo = co.xo;
+    float hpA = xo.hp0 * x + cv.xhz[0];
+    cv.xhz[0] = xo.hp1 * x - xo.ha1 * hpA + cv.xhz[1];
+    cv.xhz[1] = xo.hp2 * x - xo.ha2 * hpA;
+    const float sat = xo.hp0 * hpA + cv.xhz[2];
+    cv.xhz[2] = xo.hp1 * hpA - xo.ha1 * sat + cv.xhz[3];
+    cv.xhz[3] = xo.hp2 * hpA - xo.ha2 * sat;
+    float lpA = xo.lp0 * x + cv.xlz[0];
+    cv.xlz[0] = xo.lp1 * x - xo.la1 * lpA + cv.xlz[1];
+    cv.xlz[1] = xo.lp2 * x - xo.la2 * lpA;
+    const float bass = xo.lp0 * lpA + cv.xlz[2];
+    cv.xlz[2] = xo.lp1 * lpA - xo.la1 * bass + cv.xlz[3];
+    cv.xlz[3] = xo.lp2 * lpA - xo.la2 * bass;
+    const float dry = rearArmChain(sat, co.voice.b0, co.voice.b1, co.voice.b2,
+                                   co.voice.a1, co.voice.a2, cv.vz1, cv.vz2, 5);
     const float pre = cv.pd[cv.pidx];
     cv.pd[cv.pidx] = dry;
     cv.pidx = (cv.pidx + 1) & (kCvcPreD - 1);
 
-    const float h  = g_cvcw.hb0 * pre + cv.hz1;
-    cv.hz1 = g_cvcw.hb1 * pre - g_cvcw.ha1 * h + cv.hz2;
-    cv.hz2 = g_cvcw.hb2 * pre - g_cvcw.ha2 * h;
-    float hiA = g_cvch.hb0 * pre + cv.hhz[0];
-    cv.hhz[0] = g_cvch.hb1 * pre - g_cvch.ha1 * hiA + cv.hhz[1];
-    cv.hhz[1] = g_cvch.hb2 * pre - g_cvch.ha2 * hiA;
-    const float hi = g_cvch.lb0 * hiA + cv.hhz[2];
-    cv.hhz[2] = g_cvch.lb1 * hiA - g_cvch.la1 * hi + cv.hhz[3];
-    cv.hhz[3] = g_cvch.lb2 * hiA - g_cvch.la2 * hi;
+    const CvcWet&   cw = co.wet;
+    const CvcWetHi& ch = co.wetHi;
+    const float h  = cw.hb0 * pre + cv.hz1;
+    cv.hz1 = cw.hb1 * pre - cw.ha1 * h + cv.hz2;
+    cv.hz2 = cw.hb2 * pre - cw.ha2 * h;
+    float hiA = ch.hb0 * pre + cv.hhz[0];
+    cv.hhz[0] = ch.hb1 * pre - ch.ha1 * hiA + cv.hhz[1];
+    cv.hhz[1] = ch.hb2 * pre - ch.ha2 * hiA;
+    const float hi = ch.lb0 * hiA + cv.hhz[2];
+    cv.hhz[2] = ch.lb1 * hiA - ch.la1 * hi + cv.hhz[3];
+    cv.hhz[3] = ch.lb2 * hiA - ch.la2 * hi;
     const float send = h + kCvcRvbHiG * hi;
     float aL = send;
     for (int st = 0; st < 3; ++st)
@@ -2191,52 +2285,57 @@ static unsigned g_mixCrewMissStreak = 0;
 static unsigned g_mixCrewCool       = 0;
 static void mixCrewLane(const MixJob& j, const int lane, MixLaneOut& out)
 {
-    memcpy(out.rdBufL, j.rdBufL, sizeof(out.rdBufL));
-    memcpy(out.rdBufR, j.rdBufR, sizeof(out.rdBufR));
-    out.rdIdx = j.rdIdx;
-    out.cvc   = j.cvc;
-    out.rp    = j.rp;
+    // Each lane copies ONLY the state it owns -- the old prologue copied
+    // ~18 KB (the center room, both rear all-pass rings AND all four rear
+    // arms) for every lane of every packet, most of it never read.
     const size_t n = j.n;
     const float* sc = j.sc;
     if (lane == 0) {
         if (j.centerFold) {
+            out.cvc = j.cvc;
             CenterVirtual cv = out.cvc;
+            CvcCoefs co;
+            cvCoefsSnapshot(co);
             if (j.cLive) {
                 for (size_t i = 0; i < n; ++i)
-                    out.term[i] = cvRun(sc[i * kInCh + 2], cv, out.term2[i]);
+                    out.term[i] = cvRun(sc[i * kInCh + 2], cv, out.term2[i], co);
             } else {
                 for (size_t i = 0; i < n; ++i) {
-                    cvRun(0.0f, cv, out.term2[i]);
+                    cvRun(0.0f, cv, out.term2[i], co);
                     out.term[i] = 0.0f;
                 }
             }
             out.cvc = cv;
         }
     } else if (lane == 1) {
-        for (size_t i = 0; i < n; ++i)
-            out.term[i] = sc[i * kInCh + 4];
         if (j.rplaceOn) {
+            out.rp.sideL = j.rp.sideL;
             float inL[kScratchFrames], inR[kScratchFrames];
-            for (size_t i = 0; i < n; ++i)
-                inR[i] = sc[i * kInCh + 5];
             for (size_t i = 0; i < n; ++i) {
-                inL[i] = j.gSL * out.term[i];
-                inR[i] = j.gSR * inR[i];
+                const float s5 = sc[i * kInCh + 4];
+                out.term[i] = s5;
+                inL[i] = j.gSL * s5;
+                inR[i] = j.gSR * sc[i * kInCh + 5];
             }
             rearArmRun(inL, inR, out.term2, n, out.rp.sideL, false);
+        } else {
+            for (size_t i = 0; i < n; ++i)
+                out.term[i] = sc[i * kInCh + 4];
         }
     } else if (lane == 2) {
-        for (size_t i = 0; i < n; ++i)
-            out.term[i] = sc[i * kInCh + 5];
         if (j.rplaceOn) {
+            out.rp.sideR = j.rp.sideR;
             float inL[kScratchFrames], inR[kScratchFrames];
-            for (size_t i = 0; i < n; ++i)
-                inL[i] = sc[i * kInCh + 4];
             for (size_t i = 0; i < n; ++i) {
-                inL[i] = j.gSL * inL[i];
-                inR[i] = j.gSR * out.term[i];
+                const float s6 = sc[i * kInCh + 5];
+                out.term[i] = s6;
+                inL[i] = j.gSL * sc[i * kInCh + 4];
+                inR[i] = j.gSR * s6;
             }
             rearArmRun(inR, inL, out.term2, n, out.rp.sideR, false);
+        } else {
+            for (size_t i = 0; i < n; ++i)
+                out.term[i] = sc[i * kInCh + 5];
         }
     } else if (lane == 3) {
         RearAllpass ap;
@@ -2253,6 +2352,7 @@ static void mixCrewLane(const MixJob& j, const int lane, MixLaneOut& out)
         memcpy(out.rdBufL, ap.buf, sizeof(out.rdBufL));
         out.rdIdx = (ap.idx[1] << 7) | ap.idx[0];
         if (j.rplaceOn) {
+            out.rp.rearL = j.rp.rearL;
             RearAllpass apR;
             memcpy(apR.buf, j.rdBufR, sizeof(apR.buf));
             apR.idx[0] = j.rdIdx & 127;
@@ -2261,9 +2361,8 @@ static void mixCrewLane(const MixJob& j, const int lane, MixLaneOut& out)
             for (size_t i = 0; i < n; ++i) {
                 const float d = rearDecRun(sc[i * kInCh + 7], apR, j.decAdv);
                 inR[i] = j.rrLive ? j.gRR * d : 0.0f;
-            }
-            for (size_t i = 0; i < n; ++i)
                 inL[i] = j.gRL * out.term[i];
+            }
             rearArmRun(inL, inR, out.term2, n, out.rp.rearL, true);
         }
     } else {
@@ -2281,6 +2380,7 @@ static void mixCrewLane(const MixJob& j, const int lane, MixLaneOut& out)
         memcpy(out.rdBufR, ap.buf, sizeof(out.rdBufR));
         out.rdIdx = (ap.idx[1] << 7) | ap.idx[0];
         if (j.rplaceOn) {
+            out.rp.rearR = j.rp.rearR;
             RearAllpass apL;
             memcpy(apL.buf, j.rdBufL, sizeof(apL.buf));
             apL.idx[0] = j.rdIdx & 127;
@@ -2289,9 +2389,8 @@ static void mixCrewLane(const MixJob& j, const int lane, MixLaneOut& out)
             for (size_t i = 0; i < n; ++i) {
                 const float d = rearDecRun(sc[i * kInCh + 6], apL, j.decAdv);
                 inL[i] = j.rlLive ? j.gRL * d : 0.0f;
-            }
-            for (size_t i = 0; i < n; ++i)
                 inR[i] = j.gRR * out.term[i];
+            }
             rearArmRun(inR, inL, out.term2, n, out.rp.rearR, true);
         }
     }
@@ -2335,7 +2434,7 @@ static DWORD WINAPI mixCrewWorker(LPVOID p)
             cur = g_mixSeq.load(std::memory_order_acquire);
         }
         if (!g_mixCrewRun.load(std::memory_order_acquire)) break;
-        MixJob j;
+        static thread_local MixJob j;
         long tag = 0;
         bool fresh = false;
         int pauses = 0;
@@ -2412,13 +2511,28 @@ static thread_local float g_rpNoutRL[kScratchFrames];
 static thread_local float g_rpNoutRR[kScratchFrames];
 static thread_local float g_rpNoutSL[kScratchFrames];
 static thread_local float g_rpNoutSR[kScratchFrames];
+static thread_local float g_rfBuf[kScratchFrames * 2];
 static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
                         const float gRL, const float gRR, const float gSL, const float gSR,
                         const float gC, bool cLive,
                         bool rlLive, bool rrLive, bool decAdv,
                         const float* sc, float* chunk, const size_t n)
 {
-    MixJob j;
+    // Reuse one MixJob per thread instead of zero-filling and copying a
+    // fresh ~25 KB object on every packet; with the crew on, the job is
+    // written straight into g_mixJob under the seqlock.
+    static thread_local MixJob jLoc;
+    const bool crew = g_cfg.parallelMix &&
+                      g_mixCrewLive.load(std::memory_order_acquire) == kMixLanes &&
+                      n >= kMixCrewMinFrames &&
+                      g_mixCrewCool == 0;
+    if (g_mixCrewCool > 0) --g_mixCrewCool;
+    long tag = 0;
+    if (crew) {
+        tag = g_mixSeq.load(std::memory_order_relaxed) / 2 + 1;
+        g_mixSeq.store(tag * 2 + 1, std::memory_order_release);
+    }
+    MixJob& j = crew ? g_mixJob : jLoc;
     j.sc = sc;  j.n = n;
     j.centerFold = g_centerFold;
     j.cLive = cLive;
@@ -2430,16 +2544,7 @@ static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
     j.rplaceOn = g_rplaceOn;
     j.gRL = gRL;  j.gRR = gRR;  j.gSL = gSL;  j.gSR = gSR;
     j.rp = g_rplaceFold;
-    bool crew = g_cfg.parallelMix &&
-                g_mixCrewLive.load(std::memory_order_acquire) == kMixLanes &&
-                n >= kMixCrewMinFrames &&
-                g_mixCrewCool == 0;
-    if (g_mixCrewCool > 0) --g_mixCrewCool;
-    long tag = 0;
     if (crew) {
-        tag = g_mixSeq.load(std::memory_order_relaxed) / 2 + 1;
-        g_mixSeq.store(tag * 2 + 1, std::memory_order_release);
-        g_mixJob = j;
         g_mixSeq.store(tag * 2, std::memory_order_release);
         ++g_mixCrewRounds;
         if (g_pWakeByAddressAll) g_pWakeByAddressAll((PVOID)&g_mixSeq);
@@ -2476,11 +2581,48 @@ static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
             g_mixCrewCool   = kMixCrewArms;
         }
     }
-    if (g_centerFold) {
+    // The LFE chain works on a block-local copy of its coefficients and
+    // state so the five sections stay in registers, not globals per sample.
+    LfePsy lf = g_lfe;
+    // Empty leg3 (rears): the rears and sides fold onto the mains here, so
+    // the leg3 correction EQ is applied to that folded pair (the calibration
+    // for an empty leg3 is measured on the mains for the same reason).
+    const bool rearFoldEq = g_rearFold && g_cfg.legCalOn && tsMicCalAnyActive(g_legCalEq[2]);
+    if (rearFoldEq) {
+        float* rf = g_rfBuf;
+        for (size_t i = 0; i < n; ++i) {
+            const float* f = sc + i * kInCh;
+            float rl, rr;
+            if (j.rplaceOn) {
+                rl = L6r->term2[i] + L5->term2[i];
+                rr = L7r->term2[i] + L6->term2[i];
+            } else {
+                rl = gRL * L6r->term[i] + gSL * f[4] - 0.5f * gSR * f[5];
+                rr = gRR * L7r->term[i] + gSR * f[5] - 0.5f * gSL * f[4];
+            }
+            rf[2 * i + 0] = rl;
+            rf[2 * i + 1] = rr;
+        }
+        tsMicCalProcess2(rf, n, g_legCalEq[2]);
         for (size_t i = 0; i < n; ++i) {
             const float* f = sc + i * kInCh;
             float* o = chunk + i * kOutCh1;
-            const float lfe = gLfe * lfePsyRun(0, f[3]);
+            const float lfe = gLfe * lfePsyRunF(lf, 0, f[3]);
+            if (g_centerFold) {
+                const float cf  = cLive ? gC * Lc->term[i] : 0.0f;
+                const float cs  = gC * Lc->term2[i];
+                o[0] = gL * f[0] + lfe + cf + cs + rf[2 * i + 0];
+                o[1] = gR * f[1] + lfe + cf - cs + rf[2 * i + 1];
+            } else {
+                o[0] = gL * f[0] + lfe + rf[2 * i + 0];
+                o[1] = gR * f[1] + lfe + rf[2 * i + 1];
+            }
+        }
+    } else if (g_centerFold) {
+        for (size_t i = 0; i < n; ++i) {
+            const float* f = sc + i * kInCh;
+            float* o = chunk + i * kOutCh1;
+            const float lfe = gLfe * lfePsyRunF(lf, 0, f[3]);
             const float cf  = cLive ? gC * Lc->term[i] : 0.0f;
             const float cs  = gC * Lc->term2[i];
             const float s5  = f[4];
@@ -2497,7 +2639,7 @@ static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
         for (size_t i = 0; i < n; ++i) {
             const float* f = sc + i * kInCh;
             float* o = chunk + i * kOutCh1;
-            const float lfe = gLfe * lfePsyRun(0, f[3]);
+            const float lfe = gLfe * lfePsyRunF(lf, 0, f[3]);
             const float s5  = f[4];
             const float s6  = f[5];
             if (j.rplaceOn) {
@@ -2509,13 +2651,14 @@ static void mixCrewLeg1(const float gL, const float gR, const float gLfe,
             }
         }
     }
+    g_lfe.st[0] = lf.st[0];
     memcpy(g_rdecL.buf, L6r->rdBufL, sizeof(g_rdecL.buf));
     memcpy(g_rdecR.buf, L7r->rdBufR, sizeof(g_rdecR.buf));
     g_rdecL.idx[0] = L6r->rdIdx & 127;
     g_rdecL.idx[1] = L6r->rdIdx >> 7;
     g_rdecR.idx[0] = L7r->rdIdx & 127;
     g_rdecR.idx[1] = L7r->rdIdx >> 7;
-    g_cvc = Lc->cvc;
+    if (j.centerFold) g_cvc = Lc->cvc;
     if (j.rplaceOn) {
         g_rplaceFold.sideL = L5->rp.sideL;
         g_rplaceFold.sideR = L6->rp.sideR;
@@ -2550,6 +2693,8 @@ static void mixBlock(int idx, const float* sc, float* chunk, size_t n) {
     } else if (idx == 1) {
         const float gC = g_cfg.gainCenter;
         const float lfe4g = (g_lfeFoldLeg == 1) ? g_cfg.gainLfe : 0.0f;
+        LfePsy lfeLoc;
+        if (lfe4g != 0.0f) lfeLoc = g_lfe;
         if (g_ceq.on) {
             bool allZero = true;
             for (size_t i = 0; i < n; ++i)
@@ -2559,7 +2704,7 @@ static void mixBlock(int idx, const float* sc, float* chunk, size_t n) {
                 g_ceq.z2 = 0.0f;
                 for (size_t i = 0; i < n; ++i) {
                     float c = 0.0f;
-                    if (lfe4g != 0.0f) c = lfe4g * lfePsyRun(1, sc[i * kInCh + 3]);
+                    if (lfe4g != 0.0f) c = lfe4g * lfePsyRunF(lfeLoc, 1, sc[i * kInCh + 3]);
                     chunk[i * 2 + 0] = c;
                     chunk[i * 2 + 1] = c;
                 }
@@ -2570,7 +2715,7 @@ static void mixBlock(int idx, const float* sc, float* chunk, size_t n) {
                     g_ceq.z1 = g_ceq.b1 * x - g_ceq.a1 * y + g_ceq.z2;
                     g_ceq.z2 = g_ceq.b2 * x - g_ceq.a2 * y;
                     float c = gC * y;
-                    if (lfe4g != 0.0f) c += lfe4g * lfePsyRun(1, sc[i * kInCh + 3]);
+                    if (lfe4g != 0.0f) c += lfe4g * lfePsyRunF(lfeLoc, 1, sc[i * kInCh + 3]);
                     c = softKnee(c);
                     chunk[i * 2 + 0] = c;
                     chunk[i * 2 + 1] = c;
@@ -2579,14 +2724,17 @@ static void mixBlock(int idx, const float* sc, float* chunk, size_t n) {
         } else {
             for (size_t i = 0; i < n; ++i) {
                 float c = gC * sc[i * kInCh + 2];
-                if (lfe4g != 0.0f) c += lfe4g * lfePsyRun(1, sc[i * kInCh + 3]);
+                if (lfe4g != 0.0f) c += lfe4g * lfePsyRunF(lfeLoc, 1, sc[i * kInCh + 3]);
                 chunk[i * 2 + 0] = c;
                 chunk[i * 2 + 1] = c;
             }
         }
+        if (lfe4g != 0.0f) g_lfe.st[1] = lfeLoc.st[1];
     } else {
         const float gRL = g_cfg.gainRl, gRR = g_cfg.gainRr;
         const float gLfe4 = (g_lfeFoldLeg == 2) ? g_cfg.gainLfe : 0.0f;
+        LfePsy lfeLoc;
+        if (gLfe4 != 0.0f) lfeLoc = g_lfe;
         if (g_rplaceOn) {
             for (size_t i = 0; i < n; ++i) {
                 const float* f = sc + i * kInCh;
@@ -2602,7 +2750,7 @@ static void mixBlock(int idx, const float* sc, float* chunk, size_t n) {
                 chunk[i * 2 + 0] = g_rpNoutRL[i] + g_rpNoutSL[i];
                 chunk[i * 2 + 1] = g_rpNoutRR[i] + g_rpNoutSR[i];
                 if (gLfe4 != 0.0f) {
-                    const float lfe = gLfe4 * lfePsyRun(2, f[3]);
+                    const float lfe = gLfe4 * lfePsyRunF(lfeLoc, 2, f[3]);
                     chunk[i * 2 + 0] += lfe;
                     chunk[i * 2 + 1] += lfe;
                 }
@@ -2613,12 +2761,13 @@ static void mixBlock(int idx, const float* sc, float* chunk, size_t n) {
                 chunk[i * 2 + 0] = gRL * f[kRearLCh] + kSurroundSplit * gRL * f[kSideLCh];
                 chunk[i * 2 + 1] = gRR * f[kRearRCh] + kSurroundSplit * gRR * f[kSideRCh];
                 if (gLfe4 != 0.0f) {
-                    const float lfe = gLfe4 * lfePsyRun(2, f[3]);
+                    const float lfe = gLfe4 * lfePsyRunF(lfeLoc, 2, f[3]);
                     chunk[i * 2 + 0] += lfe;
                     chunk[i * 2 + 1] += lfe;
                 }
             }
         }
+        if (gLfe4 != 0.0f) g_lfe.st[2] = lfeLoc.st[2];
     }
 }
 static inline bool bitZero8(const float* p, size_t n) {
@@ -2977,6 +3126,7 @@ static void landReopenedRing(int idx) {
     if (have > want)
         L.raw.discardOldest((size_t)(have - want));
     if (idx < 3) tsMicCalReset(g_legCalEq[idx]);
+    if (idx == 0 && g_rearFold) tsMicCalReset(g_legCalEq[2]);
     if (idx == 0) {
         lfePsyFlushZ(0);
         rearDecFlushZ();

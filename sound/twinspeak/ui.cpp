@@ -939,6 +939,13 @@ static void guiLogSink(const char* s) {
         if (line[i] == '\r') line[i] = '\n';
     EnterCriticalSection(&g_logCS);
     g_logRing += line;
+    {
+        // Keep the diagnosis ring bounded: the engine appends its health
+        // line every second, so an uncapped ring grows without limit.
+        static constexpr size_t kLogRingMax = 256 * 1024;
+        if (g_logRing.size() > kLogRingMax * 2)
+            g_logRing.erase(0, g_logRing.size() - kLogRingMax);
+    }
     LeaveCriticalSection(&g_logCS);
 }
 static void guiSetStatus(HWND w, const char* s) {
@@ -1113,8 +1120,8 @@ static void guiBuildPages(HWND w) {
     note(w, COLA_X, 434,
          "Plays 500 ms of white noise on front legs (mains + center), 2 bass\n"
          "test tones (125, 160 Hz), then a 500 ms sweep (100 Hz..20 kHz).\n"
-         "Noise sets the average target; 75% is applied, boosts stop at +3 dB.\n"
-         "Bass follows 200 Hz gently (-6..+3 dB). Headroom prevents clipping.", 4);
+         "Noise sets the target; 75% is applied, boosts stop at +3 dB; headroom\n"
+         "prevents clipping. Empty leg3 (rears) calibrates on the mains fold.", 4);
 }
 static void guiShowPage(HWND w, int p);
 static Gdiplus::GraphicsPath* guiRoundPathRaw(const Gdiplus::RectF& r, float rad) {
@@ -2259,7 +2266,9 @@ static LRESULT CALLBACK guiWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 if (MessageBoxA(w,
                         "This plays 500 ms of white noise from the front speakers, then\n"
-                        "a bass test and a 500 ms sweep through the selected leg's speaker.\n\n"
+                        "a bass test and a 500 ms sweep through the selected leg's speaker.\n"
+                        "An empty rear leg (leg3) plays the test on the mains: the rears\n"
+                        "fold there.\n\n"
                         "Some speakers' frequencies will be LOUD.\n\n"
                         "Make sure your microphone is away from the computer fan in order for\n"
                         "calibration to be accurate.\n\n"

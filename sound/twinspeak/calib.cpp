@@ -16,6 +16,7 @@ static constexpr double kMicCalSyncGapSec  = 0.08;
 static constexpr double kMicCalSweepF0Hz   = 100.0;
 static constexpr double kMicCalSweepF1Hz   = 20000.0;
 static constexpr double kMicCalSweepToneSec = 0.50;
+static const double kMicCalSweepL = kMicCalSweepToneSec / log(kMicCalSweepF1Hz / kMicCalSweepF0Hz);
 
 static constexpr double kMicCalBassToneSec = 0.18;
 static constexpr double kMicCalBassGapSec  = 0.06;
@@ -47,8 +48,7 @@ static unsigned long long  g_micCalPlayIdx = 0;
 static float micCalSweepAt(double u)
 {
     if (u < 0.0 || u >= kMicCalSweepToneSec) return 0.0f;
-    const double L = kMicCalSweepToneSec / log(kMicCalSweepF1Hz / kMicCalSweepF0Hz);
-    const double ph = kTwoPi * kMicCalSweepF0Hz * L * (exp(u / L) - 1.0);
+    const double ph = kTwoPi * kMicCalSweepF0Hz * kMicCalSweepL * (exp(u / kMicCalSweepL) - 1.0);
     double env = 1.0;
     const double fi = 0.008, fo = kMicCalSweepToneSec - 0.008;
     if (u < fi) env = u / fi;
@@ -173,6 +173,22 @@ static bool micCalAnalyzeNoise(const float* x, size_t n, MicCalResult* R)
     if (wlen < hop * 8) return false;
     double pwr[TS_MIC_BANDS];
     const double Q = 4.318473091398109;
+    // The noise-bandwidth log grid is identical for every band: build its
+    // cos/sin table once instead of re-running 4 trig calls per grid point
+    // inside all 21 band loops.
+    const int NG = 2048;
+    const double fLoG = 20.0;
+    const double lnSpan = log((0.5 * kSampleRate) / fLoG);
+    const double dln = lnSpan / (double)(NG - 1);
+    std::vector<double> gC1(NG), gS1(NG), gC2(NG), gS2(NG), gF(NG), gWt(NG);
+    for (int k = 0; k < NG; ++k) {
+        const double f = fLoG * exp(lnSpan * (double)k / (double)(NG - 1));
+        const double ww = kTwoPi * f / (double)kSampleRate;
+        gC1[k] = cos(ww);       gS1[k] = -sin(ww);
+        gC2[k] = cos(2.0 * ww); gS2[k] = -sin(2.0 * ww);
+        gF[k]  = f;
+        gWt[k] = (k == 0 || k == NG - 1) ? 0.5 : 1.0;
+    }
     for (int i = 0; i < TS_MIC_BANDS; ++i) {
         const double w = kTwoPi * TS_MIC_BAND_HZ[i] / (double)kSampleRate;
         const double alpha = sin(w) / (2.0 * Q);
@@ -190,22 +206,13 @@ static bool micCalAnalyzeNoise(const float* x, size_t n, MicCalResult* R)
         }
         const double pv = e / (double)wlen;
         double nbw = 0.0;
-        const int NG = 2048;
-        const double fLoG = 20.0;
-        const double lnSpan = log((0.5 * kSampleRate) / fLoG);
-        const double dln = lnSpan / (double)(NG - 1);
         for (int k = 0; k < NG; ++k) {
-            const double f = fLoG * exp(lnSpan * (double)k / (double)(NG - 1));
-            const double ww = kTwoPi * f / (double)kSampleRate;
-            const double c1 = cos(ww), s1 = -sin(ww);
-            const double c2 = cos(2.0 * ww), s2 = -sin(2.0 * ww);
-            const double nr = b0 + b2 * c2;
-            const double ni = b2 * s2;
-            const double dr = 1.0 + a1 * c1 + a2 * c2;
-            const double di = a1 * s1 + a2 * s2;
+            const double nr = b0 + b2 * gC2[k];
+            const double ni = b2 * gS2[k];
+            const double dr = 1.0 + a1 * gC1[k] + a2 * gC2[k];
+            const double di = a1 * gS1[k] + a2 * gS2[k];
             const double mag2 = (nr * nr + ni * ni) / (dr * dr + di * di);
-            const double wt = (k == 0 || k == NG - 1) ? 0.5 : 1.0;
-            nbw += wt * mag2 * f * dln;
+            nbw += gWt[k] * mag2 * gF[k] * dln;
         }
         pwr[i] = (nbw > 1e-12) ? pv / nbw : 1e-30;
     }
@@ -409,6 +416,11 @@ static bool micCalAnalyze(const float* x, size_t n, MicCalResult* R, int leg, in
         snprintf(R->msg, sizeof(R->msg), "the sweep clipped -- lower the speaker volume");
         return false;
     }
+    // The ideal sweep is the same for every band: synthesize it once
+    // instead of re-running the exp/sin sweep inside all 21 band loops.
+    std::vector<float> swRef(swWin);
+    for (size_t k = 0; k < swWin; ++k)
+        swRef[k] = micCalSweepAt(((double)k - (double)swPre) / (double)kSampleRate);
     double level[TS_MIC_BANDS];
     bool   good[TS_MIC_BANDS];
     int goodCount = 0;
@@ -421,12 +433,10 @@ static bool micCalAnalyze(const float* x, size_t n, MicCalResult* R, int leg, in
         const double a0 = 1.0 + alpha;
         const double b0 = alpha / a0, b2 = -alpha / a0;
         const double a1 = -2.0 * c / a0, a2 = (1.0 - alpha) / a0;
-        auto runFilter = [&](const float* p, size_t len, bool ref, double* eOut) {
+        auto runFilter = [&](const float* p, const float* ref, size_t len, double* eOut) {
             double z1 = 0.0, z2 = 0.0, e = 0.0;
             for (size_t k = 0; k < len; ++k) {
-                const double in = ref
-                    ? (double)micCalSweepAt(((double)k - (double)swPre) / (double)kSampleRate)
-                    : (double)p[k];
+                const double in = ref ? (double)ref[k] : (double)p[k];
                 const double y = b0 * in + z1;
                 z1 = -a1 * y + z2;
                 z2 = b2 * in - a2 * y;
@@ -435,9 +445,9 @@ static bool micCalAnalyze(const float* x, size_t n, MicCalResult* R, int leg, in
             *eOut = e;
         };
         double eMeas = 0.0, eRef = 0.0, eNoise = 0.0;
-        runFilter(x + swWin0, swWin, false, &eMeas);
-        runFilter(nullptr, swWin, true, &eRef);
-        runFilter(x + nA, nm, false, &eNoise);
+        runFilter(x + swWin0, nullptr, swWin, &eMeas);
+        runFilter(nullptr, swRef.data(), swWin, &eRef);
+        runFilter(x + nA, nullptr, nm, &eNoise);
         eNoise *= (double)swWin / (double)(nm > 0 ? nm : 1);
         level[i] = 10.0 * log10((eMeas + 1e-30) / (eRef + 1e-30));
         const double snr = 10.0 * log10((eMeas + 1e-30) / (eNoise + 1e-30));
@@ -560,8 +570,18 @@ static bool micCalRun(const std::string& micNeedle, int leg, MicCalResult& out)
     ma_context_get_devices(&ctx, &pPlay, &nPlay, &pCap, &nCap);
     if (leg < 0 || leg > 2) leg = 0;
     const char* legName = legNeedle(leg);
+    bool rearFold = false;
+    if (leg == 2 && (!legName || !legName[0])) {
+        // Empty output_device3: the engine folds the rears (and sides) onto
+        // leg1's mains, so the rear leg calibrates on the mains speaker.
+        legName = legNeedle(0);
+        rearFold = true;
+    }
     if (!legName || !legName[0]) {
-        snprintf(out.msg, sizeof(out.msg), "leg%d has no output device in the ini", leg + 1);
+        if (rearFold)
+            snprintf(out.msg, sizeof(out.msg), "leg3 is empty and leg1 (mains) has no output device in the ini");
+        else
+            snprintf(out.msg, sizeof(out.msg), "leg%d has no output device in the ini", leg + 1);
         ma_context_uninit(&ctx);
         return false;
     }
@@ -691,7 +711,12 @@ static bool micCalRun(const std::string& micNeedle, int leg, MicCalResult& out)
         snprintf(out.msg, sizeof(out.msg), "microphone captured no audio");
         return false;
     }
-    return micCalAnalyze(g_micCalRec.data(), got, &out, leg, noiseCount);
+    if (!micCalAnalyze(g_micCalRec.data(), got, &out, leg, noiseCount)) return false;
+    if (rearFold) {
+        const size_t ml = strlen(out.msg);
+        snprintf(out.msg + ml, sizeof(out.msg) - ml, ", played on the mains (rear fold)");
+    }
+    return true;
 }
 DWORD WINAPI micCalThread(LPVOID)
 {

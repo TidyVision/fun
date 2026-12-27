@@ -182,6 +182,8 @@ struct TsMicCalState {
     float gainDb[TS_EQ_BANDS];
     float preGain;
     unsigned char active[TS_EQ_BANDS];
+    unsigned char activeList[TS_EQ_BANDS]; // active bands, ascending
+    int activeCount;
     bool ready;
 };
 static inline void tsMicCalReset(TsMicCalState& st)
@@ -250,23 +252,26 @@ static inline void tsMicCalSetGains(TsMicCalState& st, const float* gainsDb, dou
         }
     }
     st.preGain = (float)(0.998 / maxMag); // small safety margin below unity
+    int na = 0;
+    for (int s = 0; s < TS_EQ_BANDS; ++s)
+        if (st.active[s]) st.activeList[na++] = (unsigned char)s;
+    st.activeCount = na;
     st.ready = true;
 }
 static inline bool tsMicCalAnyActive(const TsMicCalState& st)
 {
-    for (int s = 0; s < TS_EQ_BANDS; ++s)
-        if (st.active[s]) return true;
-    return false;
+    return st.activeCount > 0;
 }
 static inline void tsMicCalProcess2Scalar(float* io, size_t frames, TsMicCalState& st)
 {
+    const int na = st.activeCount;
     TS_NOVEC
     for (size_t i = 0; i < frames; ++i) {
         float* f = io + i * 2;
         for (int c = 0; c < 2; ++c) {
             float x = f[c] * st.preGain;
-            for (int s = 0; s < TS_EQ_BANDS; ++s) {
-                if (!st.active[s]) continue;
+            for (int k = 0; k < na; ++k) {
+                const int s = st.activeList[k];
                 const float t = st.b0[s] * x + st.z1[s][c];
                 st.z1[s][c] = st.b1[s] * x - st.a1[s] * t + st.z2[s][c];
                 st.z2[s][c] = st.b2[s] * x - st.a2[s] * t;
@@ -279,27 +284,45 @@ static inline void tsMicCalProcess2Scalar(float* io, size_t frames, TsMicCalStat
 static inline void tsMicCalProcess2SSE2(float* io, size_t frames, TsMicCalState& st)
 {
 #if TS_HAVE_SSE2
+    // Hoist the active bands' coefficients and states once per call, so the
+    // sample loop has no per-band branches and no struct reloads (the old
+    // loop re-broadcast 5 scalars, branched on active and reloaded z1/z2 for
+    // every band of every frame). The 23-band cascade is latency-bound (each
+    // band feeds the next), so this trims load work; it does not shorten the
+    // serial chain.
+    const int na = st.activeCount;
+    __m128 vb0[TS_EQ_BANDS], vb1[TS_EQ_BANDS], vb2[TS_EQ_BANDS];
+    __m128 va1[TS_EQ_BANDS], va2[TS_EQ_BANDS];
+    __m128 vz1[TS_EQ_BANDS], vz2[TS_EQ_BANDS];
+    for (int k = 0; k < na; ++k) {
+        const int s = st.activeList[k];
+        vb0[k] = _mm_set1_ps(st.b0[s]);
+        vb1[k] = _mm_set1_ps(st.b1[s]);
+        vb2[k] = _mm_set1_ps(st.b2[s]);
+        va1[k] = _mm_set1_ps(st.a1[s]);
+        va2[k] = _mm_set1_ps(st.a2[s]);
+        vz1[k] = _mm_load_ps(st.z1[s]);
+        vz2[k] = _mm_load_ps(st.z2[s]);
+    }
+    const __m128 vg = _mm_set1_ps(st.preGain);
     for (size_t i = 0; i < frames; ++i) {
         float* f = io + i * 2;
-        __m128 x = _mm_mul_ps(_mm_set_ps(0.0f, 0.0f, f[1], f[0]), _mm_set1_ps(st.preGain));
-        for (int s = 0; s < TS_EQ_BANDS; ++s) {
-            if (!st.active[s]) continue;
-            const __m128 b0 = _mm_set1_ps(st.b0[s]);
-            const __m128 b1 = _mm_set1_ps(st.b1[s]);
-            const __m128 b2 = _mm_set1_ps(st.b2[s]);
-            const __m128 a1 = _mm_set1_ps(st.a1[s]);
-            const __m128 a2 = _mm_set1_ps(st.a2[s]);
-            const __m128 z1 = _mm_load_ps(st.z1[s]);
-            const __m128 z2 = _mm_load_ps(st.z2[s]);
-            const __m128 t = _mm_add_ps(_mm_mul_ps(b0, x), z1);
-            _mm_store_ps(st.z1[s], _mm_add_ps(_mm_sub_ps(_mm_mul_ps(b1, x), _mm_mul_ps(a1, t)), z2));
-            _mm_store_ps(st.z2[s], _mm_sub_ps(_mm_mul_ps(b2, x), _mm_mul_ps(a2, t)));
+        __m128 x = _mm_mul_ps(_mm_set_ps(0.0f, 0.0f, f[1], f[0]), vg);
+        for (int k = 0; k < na; ++k) {
+            const __m128 t = _mm_add_ps(_mm_mul_ps(vb0[k], x), vz1[k]);
+            vz1[k] = _mm_add_ps(_mm_sub_ps(_mm_mul_ps(vb1[k], x), _mm_mul_ps(va1[k], t)), vz2[k]);
+            vz2[k] = _mm_sub_ps(_mm_mul_ps(vb2[k], x), _mm_mul_ps(va2[k], t));
             x = t;
         }
         float tmp[4];
         _mm_storeu_ps(tmp, x);
         f[0] = tmp[0];
         f[1] = tmp[1];
+    }
+    for (int k = 0; k < na; ++k) {
+        const int s = st.activeList[k];
+        _mm_store_ps(st.z1[s], vz1[k]);
+        _mm_store_ps(st.z2[s], vz2[k]);
     }
 #else
     tsMicCalProcess2Scalar(io, frames, st);
