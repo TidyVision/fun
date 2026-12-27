@@ -1,0 +1,2658 @@
+#include "ts_common.h"
+
+struct GuiTheme {
+    const char* name;
+    COLORREF bg, panel, panel2, panelHi, line, text, dim;
+    COLORREF accent, accentDk, onText, stop, log, logBg;
+};
+static const GuiTheme kThemes[11] = {
+    { "DARK CYAN",    RGB(  9, 10, 12), RGB( 16, 18, 21), RGB( 24, 27, 31), RGB( 31, 35, 40), RGB( 44, 49, 55), RGB(226,232,234), RGB(126,136,142),
+      RGB(  0,229,238), RGB(  0,121,128), RGB(  4, 24, 26), RGB(255,105,115), RGB(150,222,214), RGB(  6,  7,  8) },
+    { "DARK BLUE",    RGB(  8, 10, 17), RGB( 14, 17, 27), RGB( 21, 26, 40), RGB( 28, 34, 50), RGB( 41, 49, 74), RGB(222,230,244), RGB(122,133,158),
+      RGB( 84,164,255), RGB( 32, 92,172), RGB(  4, 12, 26), RGB(255,105,115), RGB(150,192,236), RGB(  5,  6, 10) },
+    { "DARK YELLOW",  RGB( 14, 13,  8), RGB( 21, 20, 13), RGB( 30, 28, 18), RGB( 38, 35, 23), RGB( 56, 52, 33), RGB(235,229,210), RGB(141,134,111),
+      RGB(255,208, 64), RGB(158,124, 22), RGB( 27, 22,  4), RGB(255,105,115), RGB(226,200,122), RGB(  7,  6,  4) },
+    { "DARK GREEN",   RGB(  8, 14, 10), RGB( 14, 22, 16), RGB( 21, 31, 23), RGB( 28, 39, 30), RGB( 41, 57, 45), RGB(223,237,227), RGB(123,141,129),
+      RGB( 62,220,132), RGB( 26,132, 72), RGB(  4, 26, 14), RGB(255,105,115), RGB(151,221,182), RGB(  5,  9,  6) },
+    { "LIGHT GREEN",  RGB(242,247,240), RGB(232,240,229), RGB(221,232,217), RGB(208,222,203), RGB(152,171,147), RGB( 27, 39, 29), RGB(101,118,101),
+      RGB( 26,138, 58), RGB( 20,104, 44), RGB(244,251,243), RGB(199, 38, 52), RGB( 22, 92, 44), RGB(238,245,236) },
+    { "LIGHT ORANGE", RGB(248,243,236), RGB(239,231,219), RGB(229,218,200), RGB(216,203,181), RGB(176,155,124), RGB( 46, 35, 20), RGB(132,116, 90),
+      RGB(204,108, 18), RGB(158, 78,  8), RGB(252,247,240), RGB(190, 42, 38), RGB(142, 74, 10), RGB(244,238,228) },
+    { "LIGHT GRAY",   RGB(243,244,246), RGB(233,236,238), RGB(222,226,229), RGB(209,213,217), RGB(150,158,165), RGB( 30, 34, 40), RGB(110,118,126),
+      RGB( 66,104,158), RGB( 48, 78,120), RGB(249,250,251), RGB(195, 44, 55), RGB( 40, 68,105), RGB(238,240,242) },
+    { "LIGHT CYAN",   RGB(237,245,247), RGB(225,238,242), RGB(213,229,235), RGB(198,219,227), RGB(130,164,174), RGB( 14, 39, 45), RGB( 84,114,121),
+      RGB(  0,128,142), RGB(  0, 99,111), RGB(245,251,252), RGB(199, 44, 59), RGB(  0,104,118), RGB(231,241,244) },
+    { "DARK RED",     RGB( 14,  8,  8), RGB( 22, 13, 13), RGB( 31, 19, 19), RGB( 40, 25, 25), RGB( 60, 37, 37), RGB(235,225,225), RGB(145,124,124),
+      RGB(255, 92, 92), RGB(164, 30, 30), RGB( 28,  6,  6), RGB(255,105,115), RGB(226,150,150), RGB(  8,  5,  5) },
+    { "DARK ORANGE",  RGB( 14, 10,  6), RGB( 22, 16, 10), RGB( 31, 23, 15), RGB( 40, 30, 20), RGB( 60, 46, 30), RGB(236,229,216), RGB(146,132,110),
+      RGB(255,150, 40), RGB(164, 86, 10), RGB( 28, 16,  4), RGB(255,105,115), RGB(230,190,140), RGB(  8,  6,  4) },
+    { "LIGHT RED",    RGB(248,241,241), RGB(240,230,230), RGB(231,218,218), RGB(220,205,205), RGB(180,148,148), RGB( 48, 22, 22), RGB(136,104,104),
+      RGB(202, 52, 52), RGB(156, 36, 36), RGB(250,244,244), RGB(199, 38, 52), RGB(140, 44, 48), RGB(244,238,238) },
+};
+int g_theme = 0;
+namespace guic {
+    COLORREF cBg        = RGB(9, 10, 12);
+    COLORREF cPanel     = RGB(16, 18, 21);
+    COLORREF cPanel2    = RGB(24, 27, 31);
+    COLORREF cPanelHi   = RGB(31, 35, 40);
+    COLORREF cLine      = RGB(44, 49, 55);
+    COLORREF cText      = RGB(226, 232, 234);
+    COLORREF cDim       = RGB(126, 136, 142);
+    COLORREF cAccent    = RGB(0, 229, 238);
+    COLORREF cAccentDk  = RGB(0, 121, 128);
+    COLORREF cOnText    = RGB(4, 24, 26);
+    COLORREF cStop      = RGB(255, 105, 115);
+    COLORREF cLog       = RGB(150, 222, 214);
+    COLORREF cLogBg     = RGB(6, 7, 8);
+}
+enum {
+    IDC_TABSTRIP = 96,
+    IDC_TAB0 = 100,
+    IDC_START = 200, IDC_APPLY = 201, IDC_SAVE = 202, IDC_STATUS = 203,
+    IDC_LOG = 204,
+    IDC_REFRESH = 205, IDC_THEME = 206, IDC_TICK = 207,
+    IDC_SAVLOG = 208,
+    IDC_INDEV = 300, IDC_OUT1, IDC_OUT2, IDC_VOLEP,
+    IDC_GAIN_L, IDC_GAIN_R, IDC_GAIN_LFE, IDC_GAIN_CTR,
+    IDC_TGL_LFEFOLD,
+    IDC_OUT1MS, IDC_OUT2MS, IDC_CAPMS, IDC_RING1, IDC_RING2,
+    IDC_DELAY1, IDC_DELAY2, IDC_TGL_OUT2FIRST,
+    IDC_KSPF, IDC_KSPD,
+    IDC_TGL_STARTUP,
+    IDC_DCORR, IDC_DINTERVAL, IDC_DEEPRESYNC,
+    IDC_TGL_VOLFOLLOW, IDC_TGL_CHIMES,
+    IDC_CHIMGAIN,
+    IDC_OUT3, IDC_GAIN_RL, IDC_GAIN_RR, IDC_OFF3,
+    IDC_OUT4,
+    IDC_GAIN_SL, IDC_GAIN_SR,
+    IDC_DIAL_L, IDC_DIAL_R, IDC_DIAL_RL, IDC_DIAL_RR,
+    IDC_DIAL_LFE, IDC_DIAL_CTR, IDC_DIAL_SL, IDC_DIAL_SR,
+    IDC_ACLOCK,
+    IDC_MIC_DEV = 500, IDC_MIC_RUN, IDC_MIC_TOGGLE, IDC_MIC_METER, IDC_MIC_STATUS,
+    IDC_MIC_LEG,
+};
+HWND      g_hwnd          = nullptr;
+static HFONT     g_fUI = nullptr, g_fUIb = nullptr,
+                 g_fSml = nullptr, g_fMono = nullptr;
+static HBRUSH    g_brBg = nullptr, g_brPanel = nullptr, g_brPanel2 = nullptr,
+                 g_brLog = nullptr;
+std::string g_guiIniPath;
+static int       g_tab           = 0;
+static ULONGLONG g_tabAnimStart  = 0;
+static bool      g_fadePeriod    = false;
+static const int KTAB_FADE_MS    = 170;
+static double guiTabFade() {
+    if (!g_tabAnimStart) return 1.0;
+    const ULONGLONG dt = GetTickCount64() - g_tabAnimStart;
+    if (dt >= (ULONGLONG)KTAB_FADE_MS) return 1.0;
+    const double t = (double)dt / (double)KTAB_FADE_MS;
+    return 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+}
+static COLORREF guiLerpRGB(COLORREF a, COLORREF b, double t) {
+    return RGB(GetRValue(a) + (int)((GetRValue(b) - GetRValue(a)) * t),
+               GetGValue(a) + (int)((GetGValue(b) - GetGValue(a)) * t),
+               GetBValue(a) + (int)((GetBValue(b) - GetBValue(a)) * t));
+}
+std::map<int, bool> g_tog;
+static constexpr int kTabCount = 3;
+static std::vector<HWND> g_pageHw[kTabCount];
+static HANDLE    g_engThread     = nullptr;
+static bool      g_applyRestart  = false;
+std::atomic<int>  g_engState{0};
+std::atomic<int>  g_engRC{0};
+static std::string g_logRing;
+static std::string g_lastHealth;
+static NOTIFYICONDATAA g_nid = {};
+static ULONG_PTR g_gdipToken = 0;
+static bool g_trayVisible = false;
+bool g_startTray   = false;
+bool g_userShown   = false;
+static HWND g_trayWnd = nullptr;
+static UINT g_taskbarCreated = 0;
+static bool withinLogonWindow(unsigned long long msWindow) {
+    HWND sh = FindWindowA("Shell_TrayWnd", nullptr);
+    if (!sh) sh = FindWindowA("Progman", nullptr);
+    if (!sh) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(sh, &pid);
+    if (!pid) return false;
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!p) return false;
+    FILETIME ct, ex, kt, ut, now;
+    const BOOL ok = GetProcessTimes(p, &ct, &ex, &kt, &ut);
+    CloseHandle(p);
+    if (!ok) return false;
+    GetSystemTimeAsFileTime(&now);
+    const ULONGLONG shellStart = (ULONGLONG)ct.dwLowDateTime
+                               | ((ULONGLONG)ct.dwHighDateTime << 32);
+    const ULONGLONG nowFt      = (ULONGLONG)now.dwLowDateTime
+                               | ((ULONGLONG)now.dwHighDateTime << 32);
+    if (nowFt <= shellStart) return false;
+    const ULONGLONG shellAgeMs = (nowFt - shellStart) / 10000ULL;
+    return shellAgeMs < msWindow;
+}
+static constexpr unsigned long long kBootWindowMs = 120000;
+static void guiRepaint(HWND w, int id);
+static void trayAdd();
+void trayRemove();
+void guiRestoreWindow();
+static void guiHideToTray(HWND w);
+static void trayUpdateTip(bool running);
+static void trayBalloon(const char* text);
+static bool guiCreateRealWindow();
+static const char* kTabNames[kTabCount] = {
+    "CONFIGURATION", "TIMING", "MIC CAL"
+};
+static UINT g_dpi96 = 96;
+static int  S(int v)          { return MulDiv(v, (int)g_dpi96, 96); }
+static float Sf(float v)      { return v * (float)g_dpi96 / 96.0f; }
+static int KCLI_W     = 880, KCLI_H      = 638;
+static int KPANEL_T   = 66,  KPANEL_B    = 498;
+static int KLOG_BOTTOM= 612;
+static int kTabW[kTabCount] = { 282, 282, 282 };
+static int kTabGap    = 4, KSTRIP_PAD = 5, KSTRIP_FACE_Y = 6;
+static void guiApplyDpi() {
+    KCLI_W     = S(880);
+    KCLI_H     = S(638);
+    KPANEL_T   = S(66);
+    KPANEL_B   = S(498);
+    KLOG_BOTTOM= S(612);
+    kTabGap     = S(4);
+    KSTRIP_PAD  = S(5);
+    KSTRIP_FACE_Y = S(6);
+    const int tw = (S(866) - 2 * KSTRIP_PAD - (kTabCount - 1) * kTabGap) / kTabCount;
+    for (int i = 0; i < kTabCount; ++i) kTabW[i] = tw;
+}
+static void guiInitDpi() {
+    HDC sdc = GetDC(nullptr);
+    if (sdc) {
+        const int d = GetDeviceCaps(sdc, LOGPIXELSX);
+        if (d > 0) g_dpi96 = (UINT)d;
+        ReleaseDC(nullptr, sdc);
+    }
+    guiApplyDpi();
+}
+static Gdiplus::Color GCol(COLORREF c, BYTE a = 255);
+static void applyTheme(int i);
+static void guiMakeFonts() {
+    if (g_fUI)   { DeleteObject(g_fUI);   g_fUI   = nullptr; }
+    if (g_fUIb)  { DeleteObject(g_fUIb);  g_fUIb  = nullptr; }
+    if (g_fSml)  { DeleteObject(g_fSml);  g_fSml  = nullptr; }
+    if (g_fMono) { DeleteObject(g_fMono); g_fMono = nullptr; }
+    g_fUI   = CreateFontA(-S(13), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                          DEFAULT_PITCH | FF_DONTCARE, "Segoe UI");
+    g_fUIb  = CreateFontA(-S(13), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET,
+                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                          DEFAULT_PITCH | FF_DONTCARE, "Segoe UI");
+    g_fSml  = CreateFontA(-S(11), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                          DEFAULT_PITCH | FF_DONTCARE, "Segoe UI");
+    g_fMono = CreateFontA(-S(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                          FIXED_PITCH | FF_MODERN, "Consolas");
+}
+static void guiMakeGdi() {
+    guiMakeFonts();
+    applyTheme(g_themeSaved);
+}
+static void guiStripGpuRelease();
+static void guiApplyDwmMode();
+static void applyTheme(int i) {
+    g_theme = i % 11;
+    const GuiTheme& t = kThemes[g_theme];
+    guic::cBg = t.bg;           guic::cPanel   = t.panel;   guic::cPanel2 = t.panel2;
+    guic::cPanelHi = t.panelHi; guic::cLine    = t.line;    guic::cText   = t.text;
+    guic::cDim = t.dim;         guic::cAccent  = t.accent;  guic::cAccentDk = t.accentDk;
+    guic::cOnText = t.onText;   guic::cStop    = t.stop;    guic::cLog    = t.log;
+    guic::cLogBg = t.logBg;
+    #define TSREBR(b, c) do { if (b) DeleteObject(b); (b) = CreateSolidBrush(c); } while (0)
+    TSREBR(g_brBg,     guic::cBg);
+    TSREBR(g_brPanel,  guic::cPanel);
+    TSREBR(g_brPanel2, guic::cPanel2);
+    TSREBR(g_brLog,    guic::cLogBg);
+    #undef TSREBR
+    guiApplyDwmMode();
+    if (g_hwnd) {
+        SetWindowTextA(GetDlgItem(g_hwnd, IDC_THEME), t.name);
+        RedrawWindow(g_hwnd, nullptr, nullptr,
+                     RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME | RDW_UPDATENOW);
+        if (HWND ts = GetDlgItem(g_hwnd, IDC_TABSTRIP)) {
+            InvalidateRect(ts, nullptr, FALSE);
+            UpdateWindow(ts);
+        }
+    }
+}
+static const int COLA_X = 24, COLB_X = 460, LBL_W = 160, CTL_W = 200;
+static const int KHDR_Y = 94, KROW0 = 120;
+static Gdiplus::Color GCol(COLORREF c, BYTE a) {
+    return Gdiplus::Color(a, GetRValue(c), GetGValue(c), GetBValue(c));
+}
+static Gdiplus::GraphicsPath* guiRoundPathInset(const Gdiplus::Rect& rin, int rad, int inset) {
+    const Gdiplus::Rect r(rin.X + inset, rin.Y + inset,
+                          rin.Width - 2 * inset, rin.Height - 2 * inset);
+    Gdiplus::GraphicsPath* p = new Gdiplus::GraphicsPath();
+    const int d = rad * 2;
+    p->AddArc(r.X, r.Y, d, d, 180, 90);
+    p->AddArc(r.X + r.Width - d, r.Y, d, d, 270, 90);
+    p->AddArc(r.X + r.Width - d, r.Y + r.Height - d, d, d, 0, 90);
+    p->AddArc(r.X, r.Y + r.Height - d, d, d, 90, 90);
+    p->CloseFigure();
+    return p;
+}
+static Gdiplus::GraphicsPath* guiRoundPath(const Gdiplus::Rect& rin, int rad) {
+    return guiRoundPathInset(rin, rad, 1);
+}
+static std::wstring guiWide(const char* s) {
+    std::wstring w;
+    if (s && *s) {
+        const int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+        if (n > 1) {
+            w.resize(n - 1);
+            MultiByteToWideChar(CP_UTF8, 0, s, -1, &w[0], n);
+        }
+    }
+    return w;
+}
+static void guiAAString(Gdiplus::Graphics& g, HDC dc, const RECT& rc, const char* txt,
+                        COLORREF col, HFONT f, int align) {
+    const std::wstring wt = guiWide(txt);
+    if (wt.empty()) return;
+    Gdiplus::Font gf(dc, f);
+    Gdiplus::StringFormat sf;
+    sf.SetAlignment(align == 1 ? Gdiplus::StringAlignmentNear :
+                    align == 2 ? Gdiplus::StringAlignmentFar : Gdiplus::StringAlignmentCenter);
+    sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap | Gdiplus::StringFormatFlagsNoFitBlackBox);
+    sf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+    Gdiplus::SolidBrush br(GCol(col));
+    const Gdiplus::RectF rf((Gdiplus::REAL)rc.left, (Gdiplus::REAL)rc.top,
+                            (Gdiplus::REAL)(rc.right - rc.left), (Gdiplus::REAL)(rc.bottom - rc.top));
+    g.DrawString(wt.c_str(), (INT)wt.size(), &gf, rf, &sf, &br);
+}
+static void guiWatermark(Gdiplus::Graphics& g) {
+    static const char*  kWM = "Property of TidyVision - Copyright 2026-beyond";
+    static const std::wstring wt = guiWide(kWM);
+    if (wt.empty() || !g_hwnd) return;
+    RECT crc = { 0, 0, 880, 620 };
+    GetClientRect(g_hwnd, &crc);
+    Gdiplus::FontFamily ff(L"Arial");
+    Gdiplus::Font f(&ff, (Gdiplus::REAL)S(13), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::StringFormat sf;
+    sf.SetAlignment(Gdiplus::StringAlignmentNear);
+    sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap |
+                      Gdiplus::StringFormatFlagsNoFitBlackBox);
+    static Gdiplus::RectF mrCached(0, 0, 0, 0);
+    static bool measured = false;
+    if (!measured) {
+        const Gdiplus::RectF lay(0, 0, (Gdiplus::REAL)crc.right, (Gdiplus::REAL)crc.bottom);
+        g.MeasureString(wt.c_str(), (INT)wt.size(), &f, lay, &sf, &mrCached);
+        measured = true;
+    }
+    const Gdiplus::RectF& mr = mrCached;
+    if (mr.Width <= 0) return;
+    const Gdiplus::REAL x = (Gdiplus::REAL)(crc.right - S(14)) - mr.Width;
+    const Gdiplus::REAL y = (Gdiplus::REAL)KLOG_BOTTOM
+                          + ((Gdiplus::REAL)(crc.bottom - KLOG_BOTTOM) - mr.Height) / 2.0f;
+    const Gdiplus::RectF tr(x, y, mr.Width, mr.Height);
+    Gdiplus::LinearGradientBrush lb(tr, GCol(RGB(255, 138, 42)),
+                                    GCol(RGB(0, 229, 238)), Gdiplus::LinearGradientModeVertical);
+    g.DrawString(wt.c_str(), (INT)wt.size(), &f, tr, &sf, &lb);
+}
+static void regPage(HWND h) { g_pageHw[g_tab].push_back(h); }
+static void guiDarkCtl(HWND h) {
+    typedef HRESULT (WINAPI *SWTFN)(HWND, LPCWSTR, LPCWSTR);
+    static SWTFN f = nullptr;
+    if (!f) { HMODULE ux = LoadLibraryA("uxtheme.dll"); if (ux) f = (SWTFN)GetProcAddress(ux, "SetWindowTheme"); }
+    if (f) f(h, L"DarkMode_Explorer", nullptr);
+}
+struct TsKid {
+    HWND    h;
+    int     x, y, w, ht;
+    HFONT*  font;
+    int     comboItemH;
+};
+static std::vector<TsKid> g_kids;
+static void tsTrackChild(HWND h, int x, int y, int w, int ht,
+                         HFONT* font = nullptr, int comboItemH = 0) {
+    for (auto& k : g_kids)
+        if (k.h == h) { k.x = x; k.y = y; k.w = w; k.ht = ht;
+                        k.font = font; k.comboItemH = comboItemH; return; }
+    g_kids.push_back({ h, x, y, w, ht, font, comboItemH });
+}
+static void tsRelayoutChildren() {
+    for (auto& k : g_kids) {
+        if (!k.h || !IsWindow(k.h)) continue;
+        SetWindowPos(k.h, nullptr,
+                     S(k.x), S(k.y), S(k.w), S(k.ht),
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        if (k.font && *k.font) SendMessageW(k.h, WM_SETFONT, (WPARAM)*k.font, TRUE);
+        if (k.comboItemH > 0) {
+            SendMessageW(k.h, CB_SETITEMHEIGHT, (WPARAM)-1, (LPARAM)S(k.comboItemH));
+            InvalidateRect(k.h, nullptr, FALSE);
+        }
+    }
+}
+static HWND mkLabel(HWND w, int id, int x, int y, int cw, const char* txt, HFONT f, int ch = 20) {
+    const int dx = x, dy = y, dw2 = cw, dh = ch;
+    x = S(x); y = S(y); cw = S(cw); ch = S(ch);
+    HWND h = CreateWindowExA(0, "STATIC", txt, WS_CHILD | WS_VISIBLE,
+                             x, y, cw, ch, w, (HMENU)(INT_PTR)id, nullptr, nullptr);
+    SendMessageA(h, WM_SETFONT, (WPARAM)(f ? f : g_fUI), TRUE);
+    tsTrackChild(h, dx, dy, dw2, dh, (f == g_fUIb) ? &g_fUIb : &g_fUI);
+    regPage(h);
+    return h;
+}
+static HWND mkEdit(HWND w, int id, int x, int y, int cw, int ch, const char* val) {
+    const int dx = x, dy = y, dw2 = cw, dh = ch;
+    x = S(x); y = S(y); cw = S(cw); ch = S(ch);
+    HWND h = CreateWindowExA(0, "EDIT", val,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+        x, y, cw, ch, w, (HMENU)(INT_PTR)id, nullptr, nullptr);
+    SendMessageA(h, WM_SETFONT, (WPARAM)g_fUI, TRUE);
+    guiDarkCtl(h);
+    tsTrackChild(h, dx, dy, dw2, dh, &g_fUI);
+    regPage(h);
+    return h;
+}
+static HWND mkBtn(HWND w, int id, int x, int y, int cw, int ch, const char* txt) {
+    const int dx = x, dy = y, dw2 = cw, dh = ch;
+    x = S(x); y = S(y); cw = S(cw); ch = S(ch);
+    HWND h = CreateWindowExA(0, "BUTTON", txt,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+        x, y, cw, ch, w, (HMENU)(INT_PTR)id, nullptr, nullptr);
+    SendMessageA(h, WM_SETFONT, (WPARAM)g_fUIb, TRUE);
+    tsTrackChild(h, dx, dy, dw2, dh, &g_fUIb);
+    return h;
+}
+static HWND mkCombo(HWND w, int id, int x, int y, bool listOnly) {
+    const int dx = x, dy = y;
+    x = S(x); y = S(y);
+    HWND h = CreateWindowExA(0, "COMBOBOX", nullptr,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_AUTOHSCROLL |
+        (listOnly ? CBS_DROPDOWNLIST : CBS_DROPDOWN),
+        x, y, S(CTL_W), S(220), w, (HMENU)(INT_PTR)id, nullptr, nullptr);
+    SendMessageA(h, WM_SETFONT, (WPARAM)g_fUI, TRUE);
+    SendMessageA(h, CB_SETITEMHEIGHT, (WPARAM)-1, S(16));
+    guiDarkCtl(h);
+    tsTrackChild(h, dx, dy, CTL_W, 220, &g_fUI, 16);
+    regPage(h);
+    return h;
+}
+struct Sld { int lo, hi, pos; bool drag; };
+static std::map<HWND, Sld> g_sld;
+static int sldGetPos(HWND h) {
+    const auto it = g_sld.find(h);
+    return it != g_sld.end() ? it->second.pos : 0;
+}
+static void sldSetPos(HWND h, int p, bool redraw) {
+    const auto it = g_sld.find(h);
+    if (it == g_sld.end()) return;
+    if (p < it->second.lo) p = it->second.lo;
+    if (p > it->second.hi) p = it->second.hi;
+    it->second.pos = p;
+    if (redraw) InvalidateRect(h, nullptr, FALSE);
+}
+static void sldPaint(HWND h) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(h, &ps);
+    RECT rc;
+    GetClientRect(h, &rc);
+    FillRect(dc, &rc, g_brPanel);
+    const Sld& s = g_sld[h];
+    const int x0 = 10, x1 = rc.right - 10;
+    const int cy = (rc.top + rc.bottom) / 2;
+    const float t  = (s.hi > s.lo) ? (float)(s.pos - s.lo) / (float)(s.hi - s.lo) : 0.0f;
+    const int   tx = x0 + (int)(t * (x1 - x0) + 0.5f);
+    Gdiplus::Graphics g(dc);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    {
+        Gdiplus::GraphicsPath* p = guiRoundPath(Gdiplus::Rect(x0, cy - 3, x1 - x0, 6), 3);
+        Gdiplus::SolidBrush gb(GCol(guic::cLine));
+        g.FillPath(&gb, p);
+        delete p;
+        if (tx > x0) {
+            Gdiplus::GraphicsPath* f = guiRoundPath(Gdiplus::Rect(x0, cy - 3, tx - x0, 6), 3);
+            Gdiplus::SolidBrush fb(GCol(guic::cAccentDk));
+            g.FillPath(&fb, f);
+            delete f;
+        }
+    }
+    {
+        Gdiplus::GraphicsPath* p = guiRoundPath(Gdiplus::Rect(tx - 7, cy - 11, 14, 22), 6);
+        Gdiplus::SolidBrush fb(GCol(s.drag ? guic::cPanelHi : guic::cPanel2));
+        Gdiplus::Pen        pb(GCol(s.drag ? guic::cAccent : guic::cLine), 1.0f);
+        g.FillPath(&fb, p);
+        g.DrawPath(&pb, p);
+        delete p;
+    }
+    if (GetFocus() == h) {
+        Gdiplus::Pen fp(GCol(guic::cAccent), 1.0f);
+        fp.SetDashStyle(Gdiplus::DashStyleDash);
+        g.DrawRectangle(&fp, Gdiplus::Rect(4, 3, rc.right - rc.left - 8, rc.bottom - rc.top - 6));
+    }
+    EndPaint(h, &ps);
+}
+static void sldUpdateFromX(HWND h, Sld& s, LPARAM lp) {
+    RECT rc;
+    GetClientRect(h, &rc);
+    const int x0 = 10, x1 = rc.right - 10;
+    int x = (short)LOWORD(lp);
+    if (x < x0) x = x0;
+    if (x > x1) x = x1;
+    s.pos = s.lo + (int)((float)(x - x0) * (float)(s.hi - s.lo) / (float)(x1 - x0) + 0.5f);
+    InvalidateRect(h, nullptr, FALSE);
+}
+static LRESULT CALLBACK sldProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    Sld& s = g_sld[h];
+    switch (m) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_LBUTTONDOWN:
+        SetCapture(h);
+        SetFocus(h);
+        s.drag = true;
+        sldUpdateFromX(h, s, lp);
+        SendMessageA(GetParent(h), WM_HSCROLL, MAKEWPARAM(SB_THUMBTRACK, s.pos), (LPARAM)h);
+        return 0;
+    case WM_MOUSEMOVE:
+        if (s.drag && GetCapture() == h) {
+            sldUpdateFromX(h, s, lp);
+            SendMessageA(GetParent(h), WM_HSCROLL, MAKEWPARAM(SB_THUMBTRACK, s.pos), (LPARAM)h);
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+        s.drag = false;
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    case WM_LBUTTONUP:
+        if (s.drag) {
+            s.drag = false;
+            ReleaseCapture();
+            InvalidateRect(h, nullptr, FALSE);
+            SendMessageA(GetParent(h), WM_HSCROLL, MAKEWPARAM(SB_THUMBPOSITION, s.pos), (LPARAM)h);
+        }
+        return 0;
+    case WM_PAINT:
+        sldPaint(h);
+        return 0;
+    case WM_GETDLGCODE:
+        return DLGC_WANTARROWS;
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    case WM_KEYDOWN: {
+        int step = (s.hi > s.lo) ? (s.hi - s.lo) / 50 : 1;
+        if (step < 1) step = 1;
+        int np = s.pos;
+        if      (wp == VK_LEFT || wp == VK_DOWN) np = s.pos - step;
+        else if (wp == VK_RIGHT || wp == VK_UP)  np = s.pos + step;
+        else break;
+        if (np < s.lo) np = s.lo;
+        if (np > s.hi) np = s.hi;
+        if (np != s.pos) {
+            s.pos = np;
+            InvalidateRect(h, nullptr, FALSE);
+            SendMessageA(GetParent(h), WM_HSCROLL, MAKEWPARAM(SB_THUMBTRACK, s.pos), (LPARAM)h);
+        }
+        return 0; }
+    }
+    return DefWindowProcA(h, m, wp, lp);
+}
+struct Dial { int pos; bool drag; };
+static std::map<HWND, Dial> g_dial;
+static int dialGetPos(HWND h) {
+    const auto it = g_dial.find(h);
+    return it != g_dial.end() ? it->second.pos : 0;
+}
+static void dialSetPos(HWND h, int p, bool redraw) {
+    const auto it = g_dial.find(h);
+    if (it == g_dial.end()) return;
+    if (p < 0) p = 0;
+    if (p > 200) p = 200;
+    it->second.pos = p;
+    if (redraw) InvalidateRect(h, nullptr, FALSE);
+}
+static void dialPaint(HWND h) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(h, &ps);
+    RECT rc;
+    GetClientRect(h, &rc);
+    const int w0 = rc.right - rc.left, h0 = rc.bottom - rc.top;
+    if (w0 <= 0 || h0 <= 0) { EndPaint(h, &ps); return; }
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bm = CreateCompatibleBitmap(dc, w0, h0);
+    HBITMAP ob = (HBITMAP)SelectObject(mem, bm);
+    FillRect(mem, &rc, g_brPanel);
+    const Dial& d = g_dial[h];
+    const float t  = (float)d.pos / 200.0f;
+    const float cx = w0 * 0.5f, cy = h0 * 0.5f;
+    const float rad = (w0 < h0 ? w0 : h0) * 0.5f - 3.0f;
+    Gdiplus::Graphics g(mem);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    const float a0 = 135.0f, a1 = 405.0f;
+    {
+        Gdiplus::Pen pb(GCol(guic::cLine), 3.0f);
+        pb.SetStartCap(Gdiplus::LineCapRound);
+        pb.SetEndCap(Gdiplus::LineCapRound);
+        g.DrawArc(&pb, cx - rad, cy - rad, rad * 2.0f, rad * 2.0f, a0, a1 - a0);
+        if (t > 0.002f) {
+            Gdiplus::Pen pa(GCol(guic::cAccentDk), 3.0f);
+            pa.SetStartCap(Gdiplus::LineCapRound);
+            pa.SetEndCap(Gdiplus::LineCapRound);
+            g.DrawArc(&pa, cx - rad, cy - rad, rad * 2.0f, rad * 2.0f, a0, (a1 - a0) * t);
+        }
+    }
+    {
+        Gdiplus::GraphicsPath* p = guiRoundPath(
+            Gdiplus::Rect((int)(cx - rad * 0.62f), (int)(cy - rad * 0.62f),
+                          (int)(rad * 1.24f), (int)(rad * 1.24f)), (int)(rad * 0.62f));
+        Gdiplus::SolidBrush fb(GCol(d.drag ? guic::cPanelHi : guic::cPanel2));
+        Gdiplus::Pen        pb(GCol(d.drag ? guic::cAccent : guic::cLine), 1.0f);
+        g.FillPath(&fb, p);
+        g.DrawPath(&pb, p);
+        delete p;
+        const float ang = (a0 + (a1 - a0) * t) * 3.14159265f / 180.0f;
+        const float ir = rad * 0.20f, orR = rad * 0.86f;
+        Gdiplus::Pen np(GCol(guic::cText), 2.0f);
+        g.DrawLine(&np, cx + ir * cosf(ang), cy + ir * sinf(ang),
+                        cx + orR * cosf(ang), cy + orR * sinf(ang));
+    }
+    if (GetFocus() == h) {
+        Gdiplus::Pen fp(GCol(guic::cAccent), 1.0f);
+        fp.SetDashStyle(Gdiplus::DashStyleDash);
+        g.DrawRectangle(&fp, Gdiplus::Rect(1, 1, w0 - 2, h0 - 2));
+    }
+    BitBlt(dc, 0, 0, w0, h0, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, ob);
+    DeleteObject(bm);
+    DeleteDC(mem);
+    EndPaint(h, &ps);
+}
+static void dialUpdateFromY(HWND h, Dial& d, LPARAM lp) {
+    RECT rc;
+    GetClientRect(h, &rc);
+    const int y1 = rc.bottom - 6;
+    int y = (short)HIWORD(lp);
+    if (y < 6) y = 6;
+    if (y > y1) y = y1;
+    d.pos = (int)(0.5f + (float)(y1 - y) * 200.0f / (float)(y1 - 6));
+    InvalidateRect(h, nullptr, FALSE);
+}
+static LRESULT CALLBACK dialProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    Dial& d = g_dial[h];
+    switch (m) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_LBUTTONDOWN:
+        SetCapture(h);
+        SetFocus(h);
+        d.drag = true;
+        dialUpdateFromY(h, d, lp);
+        SendMessageA(GetParent(h), WM_HSCROLL, MAKEWPARAM(SB_THUMBTRACK, d.pos), (LPARAM)h);
+        return 0;
+    case WM_MOUSEMOVE:
+        if (d.drag && GetCapture() == h) {
+            dialUpdateFromY(h, d, lp);
+            SendMessageA(GetParent(h), WM_HSCROLL, MAKEWPARAM(SB_THUMBTRACK, d.pos), (LPARAM)h);
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+        d.drag = false;
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    case WM_LBUTTONUP:
+        if (d.drag) {
+            d.drag = false;
+            ReleaseCapture();
+            InvalidateRect(h, nullptr, FALSE);
+            SendMessageA(GetParent(h), WM_HSCROLL, MAKEWPARAM(SB_THUMBPOSITION, d.pos), (LPARAM)h);
+        }
+        return 0;
+    case WM_PAINT:
+        dialPaint(h);
+        return 0;
+    case WM_GETDLGCODE:
+        return DLGC_WANTARROWS;
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    case WM_KEYDOWN: {
+        int np = d.pos;
+        if      (wp == VK_LEFT || wp == VK_DOWN) np = d.pos - 4;
+        else if (wp == VK_RIGHT || wp == VK_UP)  np = d.pos + 4;
+        else break;
+        if (np < 0) np = 0;
+        if (np > 200) np = 200;
+        if (np != d.pos) {
+            d.pos = np;
+            InvalidateRect(h, nullptr, FALSE);
+            SendMessageA(GetParent(h), WM_HSCROLL, MAKEWPARAM(SB_THUMBTRACK, d.pos), (LPARAM)h);
+        }
+        return 0; }
+    case WM_MOUSEWHEEL: {
+        int np = d.pos + ((short)HIWORD(wp) > 0 ? 4 : -4);
+        if (np < 0) np = 0;
+        if (np > 200) np = 200;
+        if (np != d.pos) {
+            d.pos = np;
+            InvalidateRect(h, nullptr, FALSE);
+            SendMessageA(GetParent(h), WM_HSCROLL, MAKEWPARAM(SB_THUMBTRACK, d.pos), (LPARAM)h);
+        }
+        return 0; }
+    }
+    return DefWindowProcA(h, m, wp, lp);
+}
+static HWND mkDial(HWND w, int id, int x, int y, int side) {
+    const int dx = x, dy = y, dw2 = side, dh = side;
+    x = S(x); y = S(y); side = S(side);
+    static bool dialClass = false;
+    if (!dialClass) {
+        WNDCLASSA wc = {};
+        wc.lpfnWndProc   = dialProc;
+        wc.hCursor       = LoadCursor(nullptr, IDC_ARROW);
+        wc.lpszClassName = "ts_dial";
+        RegisterClassA(&wc);
+        dialClass = true;
+    }
+    HWND h = CreateWindowExA(0, "ts_dial", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                             x, y, side, side, w, (HMENU)(INT_PTR)id, nullptr, nullptr);
+    tsTrackChild(h, dx, dy, dw2, dh);
+    g_dial[h] = { 100, false };
+    InvalidateRect(h, nullptr, FALSE);
+    regPage(h);
+    return h;
+}
+static HWND mkSlider(HWND w, int id, int x, int y, int cw, int lo, int hi) {
+    const int dx = x, dy = y, dw2 = cw;
+    x = S(x); y = S(y); cw = S(cw);
+    static bool sldClass = false;
+    if (!sldClass) {
+        WNDCLASSA wc = {};
+        wc.lpfnWndProc   = sldProc;
+        wc.hCursor       = LoadCursor(nullptr, IDC_ARROW);
+        wc.lpszClassName = "ts_slider";
+        RegisterClassA(&wc);
+        sldClass = true;
+    }
+    HWND h = CreateWindowExA(0, "ts_slider", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                             x, y, cw, S(28), w, (HMENU)(INT_PTR)id, nullptr, nullptr);
+    tsTrackChild(h, dx, dy, dw2, 28);
+    g_sld[h] = { lo, hi, lo, false };
+    InvalidateRect(h, nullptr, FALSE);
+    regPage(h);
+    return h;
+}
+
+static void guiMicMeterPaint(HWND h)
+{
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(h, &ps);
+    RECT rc;
+    GetClientRect(h, &rc);
+    const int w0 = rc.right, h0 = rc.bottom;
+    if (w0 <= 0 || h0 <= 0) { EndPaint(h, &ps); return; }
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bm = CreateCompatibleBitmap(dc, w0, h0);
+    HBITMAP ob = (HBITMAP)SelectObject(mem, bm);
+    FillRect(mem, &rc, g_brPanel);
+    Gdiplus::Graphics g(mem);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    const int n = TS_EQ_BANDS;
+    const int padL = S(12), padR = S(12), padT = S(18), padB = S(24);
+    const int plotW = w0 - padL - padR;
+    const int plotH = h0 - padT - padB;
+    if (plotW > 0 && plotH > 0) {
+        const int midY = padT + plotH / 2;
+        {
+            Gdiplus::Pen zp(GCol(guic::cLine), 1.0f);
+            g.DrawLine(&zp, (Gdiplus::REAL)padL, (Gdiplus::REAL)midY,
+                       (Gdiplus::REAL)(w0 - padR), (Gdiplus::REAL)midY);
+        }
+        const int slot = plotW / n;
+        const int barW = slot * 3 / 5;
+        for (int i = 0; i < n; ++i) {
+            float db = g_cfg.legCalDb[g_micCalLegSel][i];
+            if (db < -18.0f) db = -18.0f;
+            if (db >  18.0f) db =  18.0f;
+            const int cx = padL + slot * i + slot / 2;
+            const int x0 = cx - barW / 2;
+            const int half = plotH / 2;
+            const int len = (int)(fabsf(db) / 18.0f * (float)half + 0.5f);
+            if (len > 0) {
+                Gdiplus::SolidBrush br(GCol(db >= 0.0f ? guic::cAccent : guic::cStop));
+                const int y0 = db >= 0.0f ? midY - len : midY;
+                g.FillRectangle(&br, x0, y0, barW, len);
+            }
+            char lb[16];
+            if (TS_EQ_HZ[i] >= 1000.0)
+                snprintf(lb, sizeof(lb), "%.2gk", TS_EQ_HZ[i] / 1000.0);
+            else
+                snprintf(lb, sizeof(lb), "%g", TS_EQ_HZ[i]);
+            const RECT lr = { cx - slot / 2, h0 - padB + S(4), cx + slot / 2, h0 - S(2) };
+            guiAAString(g, mem, lr, lb, guic::cDim, g_fSml, 0);
+            char gb[24];
+            snprintf(gb, sizeof(gb), "%+.1f", (double)g_cfg.legCalDb[g_micCalLegSel][i]);
+            const RECT gr = { cx - slot / 2, padT - S(16), cx + slot / 2, padT };
+            guiAAString(g, mem, gr, gb, guic::cText, g_fSml, 0);
+        }
+        if (g_micCalState.load(std::memory_order_acquire) == 1) {
+            const float pr = (float)g_micCalProg.load(std::memory_order_relaxed) / 100.0f;
+            Gdiplus::SolidBrush pb(GCol(guic::cAccentDk));
+            g.FillRectangle(&pb, padL, h0 - S(5), (int)(pr * (float)plotW), S(3));
+        }
+    }
+    BitBlt(dc, 0, 0, w0, h0, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, ob);
+    DeleteObject(bm);
+    DeleteDC(mem);
+    EndPaint(h, &ps);
+}
+static LRESULT CALLBACK micMeterProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    switch (m) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+        guiMicMeterPaint(h);
+        return 0;
+    }
+    return DefWindowProcA(h, m, wp, lp);
+}
+static HWND mkMicMeter(HWND w, int id, int x, int y, int cw, int ch)
+{
+    const int dx = x, dy = y;
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSA wc = {};
+        wc.style         = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc   = micMeterProc;
+        wc.hCursor       = LoadCursor(nullptr, IDC_ARROW);
+        wc.lpszClassName = "ts_micmeter";
+        RegisterClassA(&wc);
+        reg = true;
+    }
+    HWND h = CreateWindowExA(0, "ts_micmeter", "", WS_CHILD | WS_VISIBLE,
+                             S(x), S(y), S(cw), S(ch), w,
+                             (HMENU)(INT_PTR)id, nullptr, nullptr);
+    tsTrackChild(h, dx, dy, cw, ch);
+    regPage(h);
+    InvalidateRect(h, nullptr, FALSE);
+    return h;
+}
+static void guiMicFillCombo(HWND w)
+{
+    HWND h = GetDlgItem(w, IDC_MIC_DEV);
+    if (!h) return;
+    char cur[256] = "";
+    GetWindowTextA(h, cur, sizeof(cur));
+    ma_backend be[] = { ma_backend_wasapi };
+    ma_context ctx;
+    if (ma_context_init(be, 1, nullptr, &ctx) != MA_SUCCESS) return;
+    ma_device_info* p = nullptr; ma_uint32 np = 0;
+    ma_device_info* c = nullptr; ma_uint32 nc = 0;
+    if (ma_context_get_devices(&ctx, &p, &np, &c, &nc) == MA_SUCCESS) {
+        SendMessageA(h, CB_RESETCONTENT, 0, 0);
+        for (ma_uint32 i = 0; i < nc; ++i)
+            SendMessageA(h, CB_ADDSTRING, 0, (LPARAM)c[i].name);
+    }
+    ma_context_uninit(&ctx);
+    if (cur[0]) SetWindowTextA(h, cur);
+}
+static void row(HWND w, int colX, int y, const char* label, int id, const char* val) {
+    mkLabel(w, 0, colX, y + 2, LBL_W, label, g_fUI);
+    mkEdit(w, id, colX + LBL_W + 6, y, CTL_W, 22, val);
+}
+static void tglRow(HWND w, int colX, int y, const char* label, int id, bool on) {
+    mkLabel(w, 0, colX, y + 2, LBL_W, label, g_fUI);
+    HWND b = mkBtn(w, id, colX + LBL_W + 6, y, 60, 22, "");
+    regPage(b);
+    g_tog[id] = on;
+}
+static void header(HWND w, int colX, int y, const char* txt) {
+    static int hdrId = 600;
+    mkLabel(w, hdrId++, colX, y, 400, txt, g_fUIb);
+}
+static void note(HWND w, int colX, int y, const char* txt, int lines) {
+    mkLabel(w, 0, colX, y, 406, txt, g_fSml, lines * 15 + 4);
+}
+static void guiSetStatus(HWND w, const char* s);
+static void guiEnumNames(std::vector<std::string>& pb, std::vector<std::string>& cp) {
+    ma_backend be[] = { ma_backend_wasapi };
+    ma_context ctx;
+    if (ma_context_init(be, 1, nullptr, &ctx) != MA_SUCCESS) return;
+    ma_device_info* p = nullptr; ma_uint32 np = 0;
+    ma_device_info* c = nullptr; ma_uint32 nc = 0;
+    if (ma_context_get_devices(&ctx, &p, &np, &c, &nc) == MA_SUCCESS) {
+        for (ma_uint32 i = 0; i < np; ++i) pb.push_back(p[i].name);
+        for (ma_uint32 i = 0; i < np; ++i) cp.push_back(p[i].name);
+    }
+    ma_context_uninit(&ctx);
+}
+static void guiFillCombos(HWND w) {
+    std::vector<std::string> pb, cp;
+    guiEnumNames(pb, cp);
+    guiMicFillCombo(w);
+    const int ids[5] = { IDC_OUT1, IDC_OUT2, IDC_OUT3, IDC_OUT4, IDC_INDEV };
+    for (int k = 0; k < 5; ++k) {
+        HWND h = GetDlgItem(w, ids[k]);
+        char cur[512]; GetWindowTextA(h, cur, sizeof(cur));
+        SendMessageA(h, CB_RESETCONTENT, 0, 0);
+        const std::vector<std::string>& v = (k < 4) ? pb : cp;
+        for (size_t i = 0; i < v.size(); ++i)
+            SendMessageA(h, CB_ADDSTRING, 0, (LPARAM)v[i].c_str());
+        if (cur[0]) SetWindowTextA(h, cur);
+    }
+}
+static const char* kDialNames[8] = {
+    "gain_l", "gain_r", "gain_rl", "gain_rr",
+    "gain_lfe", "gain_center", "gain_sl", "gain_sr"
+};
+static void guiCommitDials(HWND w) {
+    float* dst[8] = { &g_cfg.gainL, &g_cfg.gainR, &g_cfg.gainRl, &g_cfg.gainRr,
+                      &g_cfg.gainLfe, &g_cfg.gainCenter, &g_cfg.gainSl, &g_cfg.gainSr };
+    const int ids[8] = { IDC_DIAL_L, IDC_DIAL_R, IDC_DIAL_RL, IDC_DIAL_RR,
+                         IDC_DIAL_LFE, IDC_DIAL_CTR, IDC_DIAL_SL, IDC_DIAL_SR };
+    for (int k = 0; k < 8; ++k) {
+        const HWND h = GetDlgItem(w, ids[k]);
+        if (h) *dst[k] = dialGetPos(h) * 0.01f;
+    }
+}
+static void guiDialsFromCfg(HWND w) {
+    const float src[8] = { g_cfg.gainL, g_cfg.gainR, g_cfg.gainRl, g_cfg.gainRr,
+                           g_cfg.gainLfe, g_cfg.gainCenter, g_cfg.gainSl, g_cfg.gainSr };
+    const int ids[8] = { IDC_DIAL_L, IDC_DIAL_R, IDC_DIAL_RL, IDC_DIAL_RR,
+                         IDC_DIAL_LFE, IDC_DIAL_CTR, IDC_DIAL_SL, IDC_DIAL_SR };
+    for (int k = 0; k < 8; ++k) {
+        const HWND h = GetDlgItem(w, ids[k]);
+        if (h) dialSetPos(h, (int)(src[k] * 100.0f + 0.5f), TRUE);
+    }
+}
+static float editFloat(HWND w, int id, float def) {
+    char b[64]; GetDlgItemTextA(w, id, b, sizeof(b));
+    return b[0] ? (float)atof(b) : def;
+}
+static std::string editStr(HWND w, int id) {
+    char b[512]; GetDlgItemTextA(w, id, b, sizeof(b));
+    return b;
+}
+static void cfgFromControls(HWND w) {
+    if (!w || !GetDlgItem(w, IDC_INDEV)) return;
+    {
+        std::string in = editStr(w, IDC_INDEV);
+        const std::string tag = " -- output";
+        if (in.size() > tag.size() &&
+            in.compare(in.size() - tag.size(), tag.size(), tag) == 0) {
+            in.resize(in.size() - tag.size());
+            while (!in.empty() && in.back() == ' ') in.pop_back();
+        }
+        if (!in.empty()) g_cfg.inputIsOutput = true;
+        g_cfg.inputDevice = in;
+    }
+    g_cfg.outputDevice1  = editStr(w, IDC_OUT1);
+    g_cfg.outputDevice2  = editStr(w, IDC_OUT2);
+    g_cfg.outputDevice3  = editStr(w, IDC_OUT3);
+    g_cfg.outputDevice4  = editStr(w, IDC_OUT4);
+    guiCommitDials(w);
+    g_cfg.delay1Ms = editFloat(w, IDC_DELAY1, 0.0f);
+    g_cfg.delay2Ms = editFloat(w, IDC_DELAY2, 0.0f);
+    g_cfg.offset3Ms = editFloat(w, IDC_OFF3, 0.0f);
+    if (GetDlgItem(w, IDC_ACLOCK)) {
+        const LRESULT sel = SendMessageA(GetDlgItem(w, IDC_ACLOCK), CB_GETCURSEL, 0, 0);
+        g_cfg.audioClock = (sel == 3 || sel == CB_ERR) ? -1 : (int)sel;
+    }
+    g_cfg.chimes          = g_tog[IDC_TGL_CHIMES];
+    g_cfg.chimeGain       = editFloat(w, IDC_CHIMGAIN, 0.4f);
+}
+static void controlsFromCfg(HWND w) {
+    char b[64];
+    SetDlgItemTextA(w, IDC_INDEV, g_cfg.inputDevice.c_str());
+    SetDlgItemTextA(w, IDC_OUT1,  g_cfg.outputDevice1.c_str());
+    SetDlgItemTextA(w, IDC_OUT2,  g_cfg.outputDevice2.c_str());
+    SetDlgItemTextA(w, IDC_OUT3,  g_cfg.outputDevice3.c_str());
+    SetDlgItemTextA(w, IDC_OUT4,  g_cfg.outputDevice4.c_str());
+    guiDialsFromCfg(w);
+    snprintf(b, 64, "%g", g_cfg.delay1Ms); SetDlgItemTextA(w, IDC_DELAY1, b);
+    snprintf(b, 64, "%g", g_cfg.delay2Ms); SetDlgItemTextA(w, IDC_DELAY2, b);
+    snprintf(b, 64, "%g", g_cfg.offset3Ms); SetDlgItemTextA(w, IDC_OFF3, b);
+    if (GetDlgItem(w, IDC_ACLOCK))
+        SendMessageA(GetDlgItem(w, IDC_ACLOCK), CB_SETCURSEL,
+                     (WPARAM)(g_cfg.audioClock < 0 ? 3 : (g_cfg.audioClock > 2 ? 0 : g_cfg.audioClock)), 0);
+    g_tog[IDC_TGL_CHIMES]     = g_cfg.chimes;
+    snprintf(b, 64, "%g", g_cfg.chimeGain);      SetDlgItemTextA(w, IDC_CHIMGAIN, b);
+    InvalidateRect(w, nullptr, TRUE);
+}
+static void guiLogSink(const char* s) {
+    std::string line(s);
+    if (line.compare(0, 5, "raw1 ") == 0) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' '))
+            line.pop_back();
+        EnterCriticalSection(&g_logCS);
+        g_lastHealth = line;
+        LeaveCriticalSection(&g_logCS);
+        return;
+    }
+    for (size_t i = 0; i < line.size(); ++i)
+        if (line[i] == '\r') line[i] = '\n';
+    EnterCriticalSection(&g_logCS);
+    g_logRing += line;
+    LeaveCriticalSection(&g_logCS);
+}
+static void guiSetStatus(HWND w, const char* s) {
+    SetDlgItemTextA(g_hwnd ? g_hwnd : w, IDC_STATUS, s);
+    const RECT sr = { S(14), S(554), S(866), S(608) };
+    InvalidateRect(g_hwnd ? g_hwnd : w, &sr, FALSE);
+}
+static DWORD WINAPI guiEngineThread(LPVOID) {
+    tlog("[twinspeak] gui           : ---- engine start (%s) ----\n", g_guiIniPath.c_str());
+    const int rc = engineMain(g_guiIniPath, false, false, true);
+    g_engRC.store(rc);
+    g_engState.store(0);
+    PostMessageA(g_hwnd, WM_APP + 2, 0, 0);
+    return 0;
+}
+void guiStartEngine(HWND w) {
+    if (g_engState.load() != 0) return;
+    if (g_micCalState.load(std::memory_order_acquire) != 0) {
+        guiSetStatus(g_hwnd, "leg calibration is running -- wait for it to finish");
+        return;
+    }
+    cfgFromControls(w);
+    cfgSanitize();
+    if (g_cfg.inputDevice.empty() || g_cfg.outputDevice1.empty()) {
+        guiSetStatus(g_hwnd, "set input_device / output_device1 first (legs 2/3/4 may stay EMPTY)");
+        if (g_trayVisible && (!g_hwnd || g_hwnd == g_trayWnd))
+            trayBalloon("Cannot start: set input_device / output_device1 in\n"
+                        "twinspeak.ini first (output_device2/3/4 may stay EMPTY).");
+        return;
+    }
+    if (!guiSaveIni())
+        tlog("[twinspeak] gui           : could not write the ini -- running with the in-window values\n");
+    g_engState.store(1);
+    guiRepaint(g_hwnd, IDC_START);
+    trayUpdateTip(true);
+    g_engThread = CreateThread(nullptr, 0, guiEngineThread, nullptr, 0, nullptr);
+}
+void guiStopEngine() {
+    const int st = g_engState.load();
+    if (st == 0 || st == 3) return;
+    g_engState.store(3);
+    if (g_hwnd) guiRepaint(g_hwnd, IDC_START);
+    g_run.store(false);
+    trayUpdateTip(false);
+}
+static void guiStopEngineJoin() {
+    if (g_engState.load() != 0) { g_engState.store(3); g_run.store(false); }
+    if (g_engThread) {
+        WaitForSingleObject(g_engThread, 10000);
+        CloseHandle(g_engThread);
+        g_engThread = nullptr;
+    }
+    g_engState.store(0);
+    if (g_hwnd) guiRepaint(g_hwnd, IDC_START);
+}
+static void comboRow(HWND w, int colX, int y, const char* label, int id,
+                     bool listOnly, const char* cur) {
+    mkLabel(w, 0, colX, y + 2, LBL_W, label, g_fUI);
+    HWND h = mkCombo(w, id, colX + LBL_W + 6, y, listOnly);
+    if (cur && cur[0]) SetWindowTextA(h, cur);
+}
+static void quadRow(HWND w, int colX, int y, int cnt, const char* const lbl[],
+                    const int id[], const char* const val[]) {
+    for (int k = 0; k < cnt; ++k) {
+        const int x = colX + k * 100;
+        mkLabel(w, 0, x, y, 92, lbl[k], g_fSml, 14);
+        mkEdit(w, id[k], x, y + 16, 92, 22, val[k]);
+    }
+}
+static void guiBuildPages(HWND w) {
+    g_tab = 0;
+    header(w, COLA_X, KHDR_Y, "CONFIGURATION");
+    comboRow(w, COLA_X, KROW0, "capture input", IDC_INDEV, false, g_cfg.inputDevice.c_str());
+    comboRow(w, COLA_X, 154, "output leg1 (mains)", IDC_OUT1, false, g_cfg.outputDevice1.c_str());
+    comboRow(w, COLA_X, 188, "output leg2 (center)", IDC_OUT2, false, g_cfg.outputDevice2.c_str());
+    comboRow(w, COLA_X, 222, "output leg3 (rears)", IDC_OUT3, false, g_cfg.outputDevice3.c_str());
+    comboRow(w, COLA_X, 256, "output leg4 (LFE fold)", IDC_OUT4, false, g_cfg.outputDevice4.c_str());
+    HWND b = mkBtn(w, IDC_REFRESH, COLA_X, 290, 150, 26, "REFRESH DEVICES");
+    regPage(b);
+    note(w, COLA_X, 324,
+         "We recommend you wait 10 seconds before doing the tick test to prepare the audio buffer preload for accurate latency compensation measurements between each audio device.", 3);
+    header(w, COLB_X, KHDR_Y, "GAIN (dials -- live, SAVE writes the ini)");
+    {
+        static const char* lbl[4] = { "gain_l", "gain_r", "gain_rl", "gain_rr" };
+        static const int   ids[4] = { IDC_DIAL_L, IDC_DIAL_R, IDC_DIAL_RL, IDC_DIAL_RR };
+        const float val[4] = { g_cfg.gainL, g_cfg.gainR, g_cfg.gainRl, g_cfg.gainRr };
+        for (int k = 0; k < 4; ++k) {
+            mkLabel(w, 0, COLB_X + k * 100, 112, 92, lbl[k], g_fSml, 14);
+            dialSetPos(mkDial(w, ids[k], COLB_X + k * 100 + 24, 126, 44),
+                       (int)(val[k] * 100.0f + 0.5f), FALSE);
+        }
+    }
+    {
+        static const char* lbl[4] = { "gain_lfe", "gain_center", "gain_sl", "gain_sr" };
+        static const int   ids[4] = { IDC_DIAL_LFE, IDC_DIAL_CTR, IDC_DIAL_SL, IDC_DIAL_SR };
+        const float val[4] = { g_cfg.gainLfe, g_cfg.gainCenter, g_cfg.gainSl, g_cfg.gainSr };
+        for (int k = 0; k < 4; ++k) {
+            mkLabel(w, 0, COLB_X + k * 100, 178, 92, lbl[k], g_fSml, 14);
+            dialSetPos(mkDial(w, ids[k], COLB_X + k * 100 + 24, 192, 44),
+                       (int)(val[k] * 100.0f + 0.5f), FALSE);
+        }
+    }
+    tglRow(w, COLB_X, 240, "enable_chime", IDC_TGL_CHIMES, g_cfg.chimes);
+    row(w, COLB_X, 274, "chime_gain", IDC_CHIMGAIN, []{ char b[32]; snprintf(b,32,"%g",g_cfg.chimeGain); return std::string(b); }().c_str());
+    tglRow(w, COLB_X, 308, "launch at Windows startup", IDC_TGL_STARTUP, startupEnabled());
+    note(w, COLB_X, 336,
+         "empty leg2 = simulated center: mains must be a stereo pair (2.1 with the\n"
+         "sub if you have one); the center is a real two-way speaker -- a 96 Hz\n"
+         "crossover (bass to both mains in-phase), the voiced satellite at 0\n"
+         "degrees, and its own room: a 65 ms tail in two bands (500 Hz LP plus\n"
+         "1-7 kHz), -10 dB wet, that reads as its own speaker in its own nave.\n"
+         "empty leg3 = simulated surround + rears: the rears fold through a flat\n"
+         "all-pass decorrelator (no comb coloration),\n"
+         "the surround with frequency-boosted L/R phase inversion, wider than L/R alone.", 7);
+    g_tab = 1;
+    header(w, COLA_X, KHDR_Y, "TIMING");
+    {
+        char b1[32], b2[32], b3[32];
+        snprintf(b1, 32, "%g", g_cfg.delay1Ms);
+        snprintf(b2, 32, "%g", g_cfg.delay2Ms);
+        snprintf(b3, 32, "%g", g_cfg.offset3Ms);
+        const char* lbl[3]  = { "delay1_ms", "delay2_ms", "offset3_ms" };
+        const int   ids[3]  = { IDC_DELAY1, IDC_DELAY2, IDC_OFF3 };
+        const char* vals[3] = { b1, b2, b3 };
+        quadRow(w, COLA_X, 118, 3, lbl, ids, vals);
+    }
+    note(w, COLA_X, 170,
+         "delay1/delay2 push one leg later, bit for bit -- put the delay on the\n"
+         "EARLY leg. offset3_ms is the same knob for the rear leg (leg3 = the\n"
+         "rears on ONE device; an empty rear device = no rear output). The\n"
+         "banner prints every est path; 'drift' already includes your delay\n"
+         "(it IS the alignment, not a fault).\n", 5);
+    {
+        HWND h = mkCombo(w, IDC_ACLOCK, COLA_X + LBL_W + 6, 264, false);
+        SendMessageA(h, CB_ADDSTRING, 0, (LPARAM)"leg1 (mains)");
+        SendMessageA(h, CB_ADDSTRING, 0, (LPARAM)"leg2 (center)");
+        SendMessageA(h, CB_ADDSTRING, 0, (LPARAM)"leg3 (rears)");
+        SendMessageA(h, CB_ADDSTRING, 0, (LPARAM)"off (independent)");
+        SendMessageA(h, CB_SETCURSEL,
+                     (WPARAM)(g_cfg.audioClock < 0 ? 3 : (g_cfg.audioClock > 2 ? 0 : g_cfg.audioClock)), 0);
+        mkLabel(w, 0, COLA_X, 266, LBL_W, "audio_clock", g_fUI);
+    }
+    note(w, COLA_X, 292,
+         "audio_clock is the leg every OTHER leg syncs to -- the reference the\n"
+         "delays are measured against (leg1 = the Realtek, the proven master).\n"
+         "Each leg's own delay_ms is compensated inside the sync, so your\n"
+         "alignment offsets are preserved, never ground away. off = every leg\n"
+         "independent (the reference carries nothing).\n", 5);
+    g_tab = 2;
+    header(w, COLA_X, KHDR_Y, "LEG CALIBRATION -- RSC-21");
+    {
+        mkLabel(w, 0, COLA_X, KROW0 + 2, LBL_W, "output leg", g_fUI);
+        HWND cb = mkCombo(w, IDC_MIC_LEG, COLA_X + LBL_W + 6, KROW0, true);
+        SendMessageA(cb, CB_ADDSTRING, 0, (LPARAM)"leg1 (mains)");
+        SendMessageA(cb, CB_ADDSTRING, 0, (LPARAM)"leg2 (center)");
+        SendMessageA(cb, CB_ADDSTRING, 0, (LPARAM)"leg3 (rears)");
+        SendMessageA(cb, CB_SETCURSEL, (WPARAM)g_micCalLegSel, 0);
+    }
+    {
+        mkLabel(w, 0, COLA_X, 154, LBL_W, "measurement microphone", g_fUI);
+        HWND cb = mkCombo(w, IDC_MIC_DEV, COLA_X + LBL_W + 6, 148, false);
+        if (!g_cfg.legCalMic.empty()) SetWindowTextA(cb, g_cfg.legCalMic.c_str());
+        guiMicFillCombo(w);
+    }
+    mkLabel(w, 0, COLA_X, 184, LBL_W, "apply correction", g_fUI);
+    regPage(mkBtn(w, IDC_MIC_TOGGLE, COLA_X + LBL_W + 6, 178, 60, 24, ""));
+    g_tog[IDC_MIC_TOGGLE] = g_cfg.legCalOn;
+    regPage(mkBtn(w, IDC_MIC_RUN, COLA_X, 214, 210, 30, "CALIBRATE THIS LEG"));
+    mkMicMeter(w, IDC_MIC_METER, COLA_X, 254, 820, 140);
+    mkLabel(w, IDC_MIC_STATUS, COLA_X, 400, 820,
+            "no calibration yet -- stop the engine, pick a leg, then press CALIBRATE", g_fSml, 32);
+    note(w, COLA_X, 434,
+         "Plays 500 ms of white noise on front legs (mains + center), 2 bass\n"
+         "test tones (125, 160 Hz), then a 500 ms sweep (100 Hz..20 kHz).\n"
+         "Noise sets the average target; 75% is applied, boosts stop at +3 dB.\n"
+         "Bass follows 200 Hz gently (-6..+3 dB). Headroom prevents clipping.", 4);
+}
+static void guiShowPage(HWND w, int p);
+static Gdiplus::GraphicsPath* guiRoundPathRaw(const Gdiplus::RectF& r, float rad) {
+    Gdiplus::GraphicsPath* p = new Gdiplus::GraphicsPath();
+    const float d = rad * 2.0f;
+    p->AddArc(r.X, r.Y, d, d, 180, 90);
+    p->AddArc(r.X + r.Width - d, r.Y, d, d, 270, 90);
+    p->AddArc(r.X + r.Width - d, r.Y + r.Height - d, d, d, 0, 90);
+    p->AddArc(r.X, r.Y + r.Height - d, d, d, 90, 90);
+    p->CloseFigure();
+    return p;
+}
+static const int KSTRIP_X = 9, KSTRIP_Y = 28, KSTRIP_W = 866, KSTRIP_H = 36;
+static ID2D1Factory1*        g_d2dFactory = nullptr;
+static ID3D11Device*         g_d3d11      = nullptr;
+static IDXGISwapChain1*      g_swap       = nullptr;
+static ID2D1Device*          g_d2dDev     = nullptr;
+static ID2D1DeviceContext*   g_dctx       = nullptr;
+static ID2D1Bitmap1*         g_target     = nullptr;
+static IDWriteFactory*       g_dwf        = nullptr;
+static IDWriteTextFormat*    g_dwfTab     = nullptr;
+static ID2D1SolidColorBrush* g_d2dBr      = nullptr;
+static HDC                   g_stripDc    = nullptr;
+static HBITMAP               g_stripBm    = nullptr;
+static HBITMAP               g_stripBmOld = nullptr;
+static int                   g_stripW = 0, g_stripH = 0;
+static bool                  g_gpuDead = false, g_gpuLogged = false;
+static bool                  g_gpuPainted = false;
+static std::wstring          g_tabWide[kTabCount];
+static const IID kTSIID_ID2D1Factory1 =
+    { 0xbb12d362, 0xdaee, 0x4b9a, { 0xaa, 0x1d, 0x14, 0xba, 0x40, 0x1c, 0xfa, 0x1f } };
+static const IID kTSIID_IDXGIDevice =
+    { 0x54ec77fa, 0x1377, 0x44e6, { 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c } };
+static const IID kTSIID_IDXGIFactory2 =
+    { 0x50c83a1c, 0xe072, 0x4c48, { 0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0x46, 0xe2 } };
+static const IID kTSIID_IDXGISurface =
+    { 0xcaf1c7ad, 0xeb31, 0x4269, { 0x92, 0xc5, 0xe4, 0xf4, 0x5b, 0xad, 0x81, 0x55 } };
+static const IID kTSIID_IDWriteFactory =
+    { 0xac338524, 0x30fa, 0x4a5e, { 0x9a, 0x6c, 0x8c, 0xc0, 0x38, 0xf3, 0x58, 0x5b } };
+static D2D1_COLOR_F D2Col(COLORREF c, BYTE a) {
+    return D2D1::ColorF(GetRValue(c) / 255.0f, GetGValue(c) / 255.0f,
+                        GetBValue(c) / 255.0f, a / 255.0f);
+}
+static bool guiStripBufEnsure(HWND w, int nw, int nh) {
+    if (g_stripDc && nw == g_stripW && nh == g_stripH) return true;
+    if (g_stripBmOld) {
+        SelectObject(g_stripDc, g_stripBmOld);
+        DeleteObject(g_stripBm);
+        g_stripBm = nullptr; g_stripBmOld = nullptr;
+    }
+    if (g_stripDc) { DeleteDC(g_stripDc); g_stripDc = nullptr; }
+    BITMAPV5HEADER bi = {};
+    bi.bV5Size        = sizeof(bi);
+    bi.bV5Width       = nw;
+    bi.bV5Height      = -nh;
+    bi.bV5Planes      = 1;
+    bi.bV5BitCount    = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask     = 0x00FF0000;
+    bi.bV5GreenMask   = 0x0000FF00;
+    bi.bV5BlueMask    = 0x000000FF;
+    bi.bV5AlphaMask   = 0xFF000000;
+    void* bits = nullptr;
+    HDC wdc = GetDC(w);
+    g_stripBm = CreateDIBSection(wdc, (BITMAPINFO*)&bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(w, wdc);
+    if (!g_stripBm) return false;
+    g_stripDc = CreateCompatibleDC(nullptr);
+    if (!g_stripDc) { DeleteObject(g_stripBm); g_stripBm = nullptr; return false; }
+    g_stripBmOld = (HBITMAP)SelectObject(g_stripDc, g_stripBm);
+    g_stripW = nw; g_stripH = nh;
+    return true;
+}
+static void guiStripGpuRelease() {
+    if (g_target) { g_target->Release(); g_target = nullptr; }
+    if (g_dctx)   { g_dctx->Release();   g_dctx   = nullptr; }
+    if (g_d2dBr)  { g_d2dBr->Release();  g_d2dBr  = nullptr; }
+    if (g_swap)   { g_swap->Release();   g_swap   = nullptr; }
+    if (g_dwfTab) { g_dwfTab->Release(); g_dwfTab = nullptr; }
+    if (g_d2dDev) { g_d2dDev->Release(); g_d2dDev = nullptr; }
+    if (g_d3d11)  { g_d3d11->Release();  g_d3d11  = nullptr; }
+}
+static bool guiStripGpuEnsure(HWND w, int cw, int ch) {
+    if (g_gpuDead) return false;
+    if (g_dctx) return true;
+    if (!g_d2dFactory) {
+        D2D1_FACTORY_OPTIONS fo = {};
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                                     kTSIID_ID2D1Factory1, &fo,
+                                     (void**)&g_d2dFactory))) {
+            g_d2dFactory = nullptr;
+            g_gpuDead = true;
+            return false;
+        }
+    }
+    UINT dfl = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1,
+                                      D3D_FEATURE_LEVEL_11_0,
+                                      D3D_FEATURE_LEVEL_10_1 };
+    D3D_FEATURE_LEVEL flGot = D3D_FEATURE_LEVEL_9_1;
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, dfl,
+                                   fls, 3, D3D11_SDK_VERSION,
+                                   &g_d3d11, &flGot, nullptr);
+    bool warp = false;
+    if (FAILED(hr)) {
+        warp = true;
+        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, dfl,
+                               fls, 3, D3D11_SDK_VERSION,
+                               &g_d3d11, &flGot, nullptr);
+    }
+    if (FAILED(hr)) { guiStripGpuRelease(); g_gpuDead = true; return false; }
+    IDXGIDevice*  xd = nullptr;
+    IDXGIAdapter* xa = nullptr;
+    IDXGIFactory2* xf = nullptr;
+    bool ok = SUCCEEDED(g_d3d11->QueryInterface(kTSIID_IDXGIDevice, (void**)&xd)) &&
+              xd && SUCCEEDED(xd->GetAdapter(&xa)) && xa &&
+              SUCCEEDED(xa->GetParent(kTSIID_IDXGIFactory2, (void**)&xf)) && xf &&
+              SUCCEEDED(g_d2dFactory->CreateDevice(xd, &g_d2dDev)) &&
+              SUCCEEDED(g_d2dDev->CreateDeviceContext(
+                  D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &g_dctx));
+    if (ok) {
+        g_dctx->SetDpi(96.0f, 96.0f);
+        g_dctx->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        g_dctx->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        DXGI_SWAP_CHAIN_DESC1 sd = {};
+        sd.Width      = (UINT)cw;
+        sd.Height     = (UINT)ch;
+        sd.Format     = DXGI_FORMAT_B8G8R8A8_UNORM;
+        sd.SampleDesc.Count = 1;
+        sd.BufferUsage    = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        sd.BufferCount    = 1;
+        sd.SwapEffect     = DXGI_SWAP_EFFECT_DISCARD;
+        hr = xf->CreateSwapChainForHwnd(g_d3d11, w, &sd, nullptr, nullptr, &g_swap);
+        ok = SUCCEEDED(hr) && g_swap != nullptr;
+    }
+    if (ok && !g_d2dBr) {
+        ok = SUCCEEDED(g_dctx->CreateSolidColorBrush(
+                D2D1::ColorF(0, 0, 0, 0), &g_d2dBr)) && g_d2dBr != nullptr;
+    }
+    if (ok) {
+        IDXGISurface* s = nullptr;
+        if (SUCCEEDED(g_swap->GetBuffer(0, kTSIID_IDXGISurface, (void**)&s)) && s) {
+            const D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+                D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                                  D2D1_ALPHA_MODE_PREMULTIPLIED));
+            ok = SUCCEEDED(g_dctx->CreateBitmapFromDxgiSurface(s, &bp, &g_target));
+            s->Release();
+            if (ok) g_dctx->SetTarget(g_target);
+        } else ok = false;
+    }
+    if (ok && !g_dwfTab) {
+        if (SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,
+                                          kTSIID_IDWriteFactory, (IUnknown**)&g_dwf))) {
+            HDC sdc = GetDC(nullptr);
+            const int dpi = GetDeviceCaps(sdc, LOGPIXELSY);
+            ReleaseDC(nullptr, sdc);
+            const float px = 13.0f * (float)(dpi > 0 ? dpi : 96) / 96.0f;
+            ok = SUCCEEDED(g_dwf->CreateTextFormat(
+                    L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                    px, L"", &g_dwfTab));
+            if (ok) {
+                g_dwfTab->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                g_dwfTab->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                g_dwfTab->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                const DWRITE_TRIMMING tr = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+                IDWriteInlineObject* sign = nullptr;
+                if (SUCCEEDED(g_dwf->CreateEllipsisTrimmingSign(g_dwfTab, &sign)) && sign) {
+                    g_dwfTab->SetTrimming(&tr, sign);
+                    sign->Release();
+                } else {
+                    g_dwfTab->SetTrimming(&tr, nullptr);
+                }
+            }
+        } else ok = false;
+    }
+    if (xa) xa->Release();
+    if (xf) xf->Release();
+    if (xd) xd->Release();
+    if (!ok) { guiStripGpuRelease(); g_gpuDead = true; return false; }
+    if (!g_gpuLogged) {
+        g_gpuLogged = true;
+        tlog("[twinspeak] gui           : tab strip on GPU -- Direct2D 1.1 / DXGI swap chain (bitblt model%s)\n",
+             warp ? ", WARP adapter" : "");
+    }
+    return true;
+}
+static Gdiplus::Bitmap*   g_lblBmp = nullptr;
+static Gdiplus::Graphics* g_lblG   = nullptr;
+static int                g_lblW = 0, g_lblH = 0;
+static void guiStripLabelsRelease() {
+    delete g_lblG;  g_lblG  = nullptr;
+    delete g_lblBmp; g_lblBmp = nullptr;
+    g_lblW = 0; g_lblH = 0;
+}
+static Gdiplus::Bitmap* guiStripLabelLayer(int cw, int ch, double fs, HDC dc) {
+    if (!g_lblBmp || g_lblW != cw || g_lblH != ch) {
+        guiStripLabelsRelease();
+        g_lblBmp = new Gdiplus::Bitmap(cw, ch, PixelFormat32bppARGB);
+        if (g_lblBmp) g_lblG = new Gdiplus::Graphics(g_lblBmp);
+        if (!g_lblBmp || !g_lblG) { guiStripLabelsRelease(); return nullptr; }
+        g_lblW = cw; g_lblH = ch;
+    }
+    g_lblG->SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+    g_lblG->Clear(Gdiplus::Color(0, 0, 0, 0));
+    for (int i = 0, fx = KSTRIP_PAD; i < kTabCount; fx += kTabW[i] + kTabGap, ++i) {
+        const bool act = (i == g_tab);
+        const RECT trc = { fx, KSTRIP_FACE_Y - 1, fx + kTabW[i], KSTRIP_FACE_Y + S(25) };
+        guiAAString(*g_lblG, dc, trc, kTabNames[i],
+                    act ? guiLerpRGB(guic::cText, guic::cAccent, fs) : guic::cText,
+                    g_fUIb, 0);
+    }
+    return g_lblBmp;
+}
+static LRESULT CALLBACK tabStripProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_LBUTTONUP: {
+        const int x = (int)(short)LOWORD(lp);
+        for (int i = 0, fx = KSTRIP_PAD; i < kTabCount; fx += kTabW[i] + kTabGap, ++i)
+            if (x >= fx && x < fx + kTabW[i]) {
+                if (i != g_tab) guiShowPage(GetParent(w), i);
+                return 0;
+            }
+        return 0; }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(w, &ps);
+        RECT rc; GetClientRect(w, &rc);
+        const int cw = rc.right, ch = rc.bottom;
+        if (cw <= 0 || ch <= 0) { EndPaint(w, &ps); return 0; }
+        const double fs = guiTabFade();
+        bool gpu = guiStripGpuEnsure(w, cw, ch);
+        if (gpu && !g_gpuPainted) {
+            FillRect(dc, &rc, g_brBg);
+            g_gpuPainted = true;
+        }
+        if (gpu) {
+            #define TSBRCOL(col, a) do { \
+                g_d2dBr->SetColor(D2Col((col), (BYTE)(a))); } while (0)
+            g_dctx->BeginDraw();
+            g_dctx->Clear(D2Col(guic::cBg, 255));
+            {
+                int fxs = KSTRIP_PAD;
+                for (int i = 0; i < g_tab; ++i) fxs += kTabW[i] + kTabGap;
+                const float fx = (float)fxs, fy = (float)KSTRIP_FACE_Y;
+                const float fw = (float)kTabW[g_tab], fh = Sf(23.0f);
+                const float mid[3] = { 1.35f, 2.90f, 4.40f };
+                const float wd [3] = { 1.70f, 1.40f, 1.60f };
+                const BYTE  al [3] = { 80, 44, 22 };
+                for (int k = 0; k < 3; ++k) {
+                    const float s = Sf(mid[k]);
+                    const D2D1_ROUNDED_RECT rr = {
+                        D2D1_RECT_F{ fx - s, fy - s, fx + fw + s, fy + fh + s },
+                        Sf(6.0f) + s, Sf(6.0f) + s };
+                    TSBRCOL(guic::cAccent, al[k] * fs);
+                    g_dctx->DrawRoundedRectangle(rr, g_d2dBr, Sf(wd[k]));
+                }
+            }
+            for (int i = 0, ix = KSTRIP_PAD; i < kTabCount; ix += kTabW[i] + kTabGap, ++i) {
+                const bool act = (i == g_tab);
+                const D2D1_ROUNDED_RECT rr = {
+                    D2D1_RECT_F{ (float)ix + 1.0f, (float)KSTRIP_FACE_Y + 1.0f,
+                                 (float)ix + kTabW[i] - 1.0f,
+                                 (float)KSTRIP_FACE_Y + Sf(22.0f) }, Sf(6.0f), Sf(6.0f) };
+                if (act) {
+                    TSBRCOL(guic::cPanelHi, 255 * fs);
+                    g_dctx->FillRoundedRectangle(rr, g_d2dBr);
+                }
+                TSBRCOL(guic::cLine, 255);
+                g_dctx->DrawRoundedRectangle(rr, g_d2dBr, 1.0f);
+                if (act) {
+                    TSBRCOL(guic::cAccent, 255 * fs);
+                    g_dctx->DrawRoundedRectangle(rr, g_d2dBr, 1.0f);
+                }
+            }
+            bool labelsDrawn = false;
+            if (Gdiplus::Bitmap* lb = guiStripLabelLayer(cw, ch, fs, dc)) {
+                Gdiplus::BitmapData bd;
+                const Gdiplus::Rect lr(0, 0, cw, ch);
+                if (lb->LockBits(&lr, Gdiplus::ImageLockModeRead,
+                                 PixelFormat32bppPARGB, &bd) == Gdiplus::Ok) {
+                    const D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
+                        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                                          D2D1_ALPHA_MODE_PREMULTIPLIED));
+                    ID2D1Bitmap* bm = nullptr;
+                    if (SUCCEEDED(g_dctx->CreateBitmap(
+                            D2D1::SizeU((UINT32)cw, (UINT32)ch),
+                            bd.Scan0, (UINT32)bd.Stride, &bp, &bm)) && bm) {
+                        g_dctx->DrawBitmap(bm,
+                            D2D1::RectF(0.0f, 0.0f, (float)cw, (float)ch));
+                        bm->Release();
+                        labelsDrawn = true;
+                    }
+                    lb->UnlockBits(&bd);
+                }
+            }
+            if (!labelsDrawn) {
+                for (int i = 0, fx = KSTRIP_PAD; i < kTabCount; fx += kTabW[i] + kTabGap, ++i) {
+                    const bool act = (i == g_tab);
+                    if (g_tabWide[i].empty()) g_tabWide[i] = guiWide(kTabNames[i]);
+                    TSBRCOL(act ? guiLerpRGB(guic::cText, guic::cAccent, fs)
+                                : guic::cText, 255);
+                    const D2D1_RECT_F tr = {
+                        (float)fx, (float)KSTRIP_FACE_Y - 1.0f,
+                        (float)(fx + kTabW[i]), (float)KSTRIP_FACE_Y + Sf(25.0f) };
+                    g_dctx->DrawText(g_tabWide[i].c_str(),
+                                     (UINT32)g_tabWide[i].size(), g_dwfTab, tr, g_d2dBr);
+                }
+            }
+            #undef TSBRCOL
+            const HRESULT ehr = g_dctx->EndDraw(nullptr, nullptr);
+            if (SUCCEEDED(ehr)) {
+                g_swap->Present(0, 0);
+            } else {
+                gpu = false;
+                guiStripGpuRelease();
+            }
+        }
+        if (!gpu) {
+            if (!guiStripBufEnsure(w, cw, ch)) { EndPaint(w, &ps); return 0; }
+            HDC buf = g_stripDc;
+            FillRect(buf, &rc, g_brBg);
+            Gdiplus::Graphics g(buf);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+            const double fs2 = fs;
+            int fxs = KSTRIP_PAD;
+            for (int i = 0; i < g_tab; ++i) fxs += kTabW[i] + kTabGap;
+            const Gdiplus::RectF fr((Gdiplus::REAL)fxs,
+                                    (Gdiplus::REAL)KSTRIP_FACE_Y,
+                                    (Gdiplus::REAL)kTabW[g_tab], Sf(23.0f));
+            const float mid[3] = { 1.35f, 2.90f, 4.40f };
+            const float wd [3] = { 1.70f, 1.40f, 1.60f };
+            const BYTE  al [3] = { 80, 44, 22 };
+            for (int k = 0; k < 3; ++k) {
+                const float s = Sf(mid[k]);
+                const Gdiplus::RectF e(fr.X - s, fr.Y - s,
+                                       fr.Width + 2.0f * s, fr.Height + 2.0f * s);
+                Gdiplus::GraphicsPath* bp = guiRoundPathRaw(e, Sf(6.0f) + s);
+                Gdiplus::Pen gp(GCol(guic::cAccent, (BYTE)(al[k] * fs2)), Sf(wd[k]));
+                g.DrawPath(&gp, bp);
+                delete bp;
+            }
+            for (int i = 0, fx = KSTRIP_PAD; i < kTabCount; fx += kTabW[i] + kTabGap, ++i) {
+                const bool act = (i == g_tab);
+                const Gdiplus::Rect fr2(fx, KSTRIP_FACE_Y, kTabW[i], S(23));
+                Gdiplus::GraphicsPath* p = guiRoundPath(fr2, S(6));
+                if (act) {
+                    Gdiplus::SolidBrush fb(GCol(guic::cPanelHi, (BYTE)(255 * fs2)));
+                    g.FillPath(&fb, p);
+                }
+                Gdiplus::Pen pb(GCol(guic::cLine), 1.0f);
+                g.DrawPath(&pb, p);
+                if (act) {
+                    Gdiplus::Pen ab(GCol(guic::cAccent, (BYTE)(255 * fs2)), 1.0f);
+                    g.DrawPath(&ab, p);
+                }
+                delete p;
+                const RECT trc = { fx, KSTRIP_FACE_Y - 1, fx + kTabW[i], KSTRIP_FACE_Y + S(25) };
+                guiAAString(g, buf, trc, kTabNames[i],
+                            act ? guiLerpRGB(guic::cText, guic::cAccent, fs) : guic::cText,
+                            g_fUIb, 0);
+            }
+            BitBlt(dc, 0, 0, cw, ch, buf, 0, 0, SRCCOPY);
+        }
+        EndPaint(w, &ps);
+        return 0; }
+    }
+    return DefWindowProcA(w, msg, wp, lp);
+}
+static void guiMakeTabStrip(HWND w) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSA wc = {};
+        wc.style         = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc   = tabStripProc;
+        wc.hInstance     = GetModuleHandleA(nullptr);
+        wc.hCursor       = LoadCursor(nullptr, IDC_ARROW);
+        wc.lpszClassName = "TidyTabStrip4";
+        RegisterClassA(&wc);
+        reg = true;
+    }
+    HWND ts = CreateWindowExA(0, "TidyTabStrip4", nullptr, WS_CHILD | WS_VISIBLE,
+                    S(KSTRIP_X), S(KSTRIP_Y), S(KSTRIP_W), S(KSTRIP_H), w,
+                    (HMENU)(INT_PTR)IDC_TABSTRIP, nullptr, nullptr);
+    tsTrackChild(ts, KSTRIP_X, KSTRIP_Y, KSTRIP_W, KSTRIP_H);
+}
+static void guiBuildControls(HWND w) {
+    mkBtn(w, IDC_START, 14, 510, 140, 36, "");
+    mkBtn(w, IDC_APPLY, 162, 510, 150, 36, "APPLY + RESTART");
+    mkBtn(w, IDC_SAVE, 320, 510, 120, 36, "SAVE INI");
+    mkBtn(w, IDC_TICK, 448, 510, 150, 36, "120 BPM TICK TEST");
+    mkBtn(w, IDC_THEME, 606, 510, 150, 36, kThemes[g_theme].name);
+    mkBtn(w, IDC_SAVLOG, 560, 612, 306, 26, "DOWNLOAD LOG FOR DIAGNOSIS");
+    HWND st = CreateWindowExA(0, "STATIC", "engine stopped", WS_CHILD,
+                              S(14), S(554), S(852), S(54),
+                              w, (HMENU)(INT_PTR)IDC_STATUS, nullptr, nullptr);
+    SendMessageA(st, WM_SETFONT, (WPARAM)g_fMono, TRUE);
+    tsTrackChild(st, 14, 554, 852, 54, &g_fMono);
+    guiMakeTabStrip(w);
+    guiBuildPages(w);
+}
+static void guiShowPage(HWND w, int p) {
+    UpdateWindow(w);
+    SendMessageA(w, WM_SETREDRAW, FALSE, 0);
+    for (int i = 0; i < kTabCount; ++i)
+        for (size_t k = 0; k < g_pageHw[i].size(); ++k)
+            ShowWindow(g_pageHw[i][k], i == p ? SW_SHOW : SW_HIDE);
+    SendMessageA(w, WM_SETREDRAW, TRUE, 0);
+    g_tab = p;
+    g_tabAnimStart = GetTickCount64();
+    RedrawWindow(w, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_NOERASE);
+    if (!g_fadePeriod) { timeBeginPeriod(1); g_fadePeriod = true; }
+    SetTimer(w, 2, 16, nullptr);
+    if (HWND ts = GetDlgItem(w, IDC_TABSTRIP)) InvalidateRect(ts, nullptr, TRUE);
+}
+static void guiRepaint(HWND w, int id) {
+    if (HWND h = GetDlgItem(w, id)) InvalidateRect(h, nullptr, TRUE);
+}
+static HDC     g_btnDc    = nullptr;
+static HBITMAP g_btnBm    = nullptr, g_btnBmOld = nullptr;
+static int     g_btnW = 0, g_btnH = 0;
+static HDC guiBtnBufEnsure(int w, int h) {
+    if (g_btnDc && w + 1 <= g_btnW && h + 1 <= g_btnH) return g_btnDc;
+    if (g_btnBmOld) {
+        SelectObject(g_btnDc, g_btnBmOld);
+        DeleteObject(g_btnBm);
+        g_btnBm = nullptr; g_btnBmOld = nullptr;
+    }
+    if (g_btnDc) { DeleteDC(g_btnDc); g_btnDc = nullptr; }
+    HDC sdc = GetDC(nullptr);
+    g_btnDc = CreateCompatibleDC(sdc);
+    g_btnBm = CreateCompatibleBitmap(sdc, w + 1, h + 1);
+    ReleaseDC(nullptr, sdc);
+    if (!g_btnDc || !g_btnBm) {
+        if (g_btnDc) { DeleteDC(g_btnDc); g_btnDc = nullptr; }
+        if (g_btnBm) { DeleteObject(g_btnBm); g_btnBm = nullptr; }
+        return nullptr;
+    }
+    g_btnBmOld = (HBITMAP)SelectObject(g_btnDc, g_btnBm);
+    g_btnW = w + 1; g_btnH = h + 1;
+    return g_btnDc;
+}
+static const char* kRunKey = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const char* kRunVal = "twinspeak";
+bool startupEnabled() {
+    HKEY k;
+    if (RegOpenKeyExA(HKEY_CURRENT_USER, kRunKey, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+        return false;
+    const LONG r = RegQueryValueExA(k, kRunVal, nullptr, nullptr, nullptr, nullptr);
+    RegCloseKey(k);
+    return r == ERROR_SUCCESS;
+}
+static void startupSet(bool on) {
+    HKEY k;
+    if (RegCreateKeyExA(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE,
+                        nullptr, &k, nullptr) != ERROR_SUCCESS) return;
+    if (on) {
+        char exe[MAX_PATH];
+        GetModuleFileNameA(nullptr, exe, MAX_PATH);
+        std::string cmd = std::string("\"") + exe + "\" --tray";
+        RegSetValueExA(k, kRunVal, 0, REG_SZ, (const BYTE*)cmd.c_str(), (DWORD)cmd.size() + 1);
+    } else {
+        RegDeleteValueA(k, kRunVal);
+    }
+    RegCloseKey(k);
+}
+void guiSyncAutostart(HWND w, bool on) {
+    startupSet(on);
+    g_tog[IDC_TGL_STARTUP] = on;
+    guiRepaint(w, IDC_TGL_STARTUP);
+    guiSetStatus(w, on
+        ? "startup: twinspeak will run at sign-in (hidden in the tray)"
+        : "startup entry removed");
+}
+static void trayUpdateTip(bool running) {
+    if (!g_trayVisible) return;
+    g_nid.uFlags = NIF_TIP;
+    lstrcpynA(g_nid.szTip, running ? "TidyVision TwinSpeak -- engine running"
+                                   : "TidyVision TwinSpeak -- engine stopped",
+              (int)sizeof(g_nid.szTip));
+    Shell_NotifyIconA(NIM_MODIFY, &g_nid);
+}
+void trayRemove() {
+    if (!g_trayVisible) return;
+    Shell_NotifyIconA(NIM_DELETE, &g_nid);
+    g_trayVisible = false;
+}
+static void trayAdd() {
+    if (!g_hwnd || g_trayVisible) return;
+    const HWND owner = g_nid.hWnd ? g_nid.hWnd : g_hwnd;
+    ZeroMemory(&g_nid, sizeof(g_nid));
+    g_nid.cbSize           = sizeof(g_nid);
+    g_nid.hWnd             = owner;
+    g_nid.uID              = 1;
+    g_nid.uFlags           = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    g_nid.uCallbackMessage = WM_APP + 3;
+    g_nid.hIcon = (HICON)LoadImageA(GetModuleHandleA(nullptr), MAKEINTRESOURCEA(1),
+                                    IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                    GetSystemMetrics(SM_CYSMICON), LR_SHARED);
+    if (!g_nid.hIcon) g_nid.hIcon = LoadIconA(nullptr, IDI_APPLICATION);
+    lstrcpynA(g_nid.szTip, "TidyVision TwinSpeak", (int)sizeof(g_nid.szTip));
+    g_trayVisible = Shell_NotifyIconA(NIM_ADD, &g_nid) != FALSE;
+    if (!g_trayVisible) {
+        SetTimer(g_hwnd, 3, 2000, nullptr);
+        return;
+    }
+    KillTimer(owner, 3);
+    if (g_hwnd != owner) KillTimer(g_hwnd, 3);
+    trayUpdateTip(g_engState.load() != 0);
+}
+static void trayBalloon(const char* text) {
+    if (!g_trayVisible) return;
+    g_nid.uFlags       = NIF_INFO;
+    lstrcpynA(g_nid.szInfoTitle, "TidyVision TwinSpeak", (int)sizeof(g_nid.szInfoTitle));
+    lstrcpynA(g_nid.szInfo, text, (int)sizeof(g_nid.szInfo));
+    g_nid.dwInfoFlags = NIIF_INFO;
+    Shell_NotifyIconA(NIM_MODIFY, &g_nid);
+}
+static void tsAllowUiMessages(HWND w) {
+    if (!w) return;
+    typedef struct TS_CFS { DWORD cbSize; DWORD ExtStatus; } TS_CFS;
+    typedef BOOL (WINAPI *TS_CWMFE)(HWND, UINT, DWORD, TS_CFS*);
+    #ifndef MSGFLT_ALLOW
+    #define MSGFLT_ALLOW 1
+    #endif
+    const TS_CWMFE f = (TS_CWMFE)(void*)GetProcAddress(
+        GetModuleHandleA("user32.dll"), "ChangeWindowMessageFilterEx");
+    if (!f) return;
+    f(w, g_taskbarCreated, MSGFLT_ALLOW, (TS_CFS*)nullptr);
+    f(w, WM_APP + 4,       MSGFLT_ALLOW, (TS_CFS*)nullptr);
+    f(w, WM_APP + 5,       MSGFLT_ALLOW, (TS_CFS*)nullptr);
+    f(w, WM_APP + 6,       MSGFLT_ALLOW, (TS_CFS*)nullptr);
+}
+static void guiClampToWorkArea(HWND w) {
+    if (!w || !IsWindow(w)) return;
+    RECT wr; if (!GetWindowRect(w, &wr)) return;
+    HMONITOR mon = MonitorFromRect(&wr, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi; mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoA(mon, &mi)) return;
+    int x = wr.left, y = wr.top;
+    const int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+    if (y + wh > mi.rcWork.bottom) y = mi.rcWork.bottom - wh;
+    if (y < mi.rcWork.top) y = mi.rcWork.top;
+    if (x + ww > mi.rcWork.right) x = mi.rcWork.right - ww;
+    if (x < mi.rcWork.left) x = mi.rcWork.left;
+    if (x != wr.left || y != wr.top)
+        SetWindowPos(w, nullptr, x, y, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+void guiCaptureWindowPos(HWND w) {
+    if (!w || !IsWindow(w) || w == g_trayWnd || w != g_hwnd) return;
+    RECT wr; if (!GetWindowRect(w, &wr)) return;
+    g_guiWinX = wr.left;
+    g_guiWinY = wr.top;
+}
+static bool guiCreateRealWindow() {
+    if (g_hwnd && g_hwnd != g_trayWnd) return true;
+    HINSTANCE hi = GetModuleHandleA(nullptr);
+    DWORD kstyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU
+                   | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    RECT krc = { 0, 0, KCLI_W, KCLI_H };
+    AdjustWindowRectEx(&krc, kstyle, FALSE, 0);
+    const int kww = krc.right - krc.left;
+    const int kwh = krc.bottom - krc.top;
+    g_hwnd = CreateWindowExW(0, L"twinspeak.control",
+                             L"TidyVision TwinSpeak",
+                             kstyle,
+                             CW_USEDEFAULT, CW_USEDEFAULT, kww, kwh,
+                             nullptr, nullptr, hi, nullptr);
+    if (!g_hwnd) return false;
+    {
+        typedef HRESULT (WINAPI *TS_DWMSA)(HWND, DWORD, LPCVOID, DWORD);
+        const TS_DWMSA dwmSet = (TS_DWMSA)GetProcAddress(
+            LoadLibraryA("dwmapi.dll"), "DwmSetWindowAttribute");
+        if (dwmSet) {
+            const int corner = 1;
+            dwmSet(g_hwnd, 33  ,
+                   &corner, sizeof(corner));
+        }
+        guiApplyDwmMode();
+    }
+    menusAddSystemExit(g_hwnd);
+    tsAllowUiMessages(g_hwnd);
+    if (g_guiWinX != -99999 && g_guiWinY != -99999)
+        SetWindowPos(g_hwnd, nullptr, g_guiWinX, g_guiWinY, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    guiBuildControls(g_hwnd);
+    controlsFromCfg(g_hwnd);
+    guiShowPage(g_hwnd, 0);
+    guiFillCombos(g_hwnd);
+    RedrawWindow(g_hwnd, nullptr, nullptr,
+                 RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME | RDW_UPDATENOW);
+    SetTimer(g_hwnd, 1, 250, nullptr);
+    tlog("[twinspeak] gui           : control window up -- ini at %s\n", g_guiIniPath.c_str());
+    return true;
+}
+static int g_tbNag = 0;
+static int g_tbCycle = 0;
+static bool g_tbForce = false;
+static void tsAnnounceToTaskbar(HWND w) {
+    if (!w || !IsWindow(w)) return;
+    wchar_t title[128];
+    const int n = GetWindowTextW(w, title, 126);
+    if (n <= 0) return;
+    wchar_t bumped[128];
+    wcscpy(bumped, title);
+    wcscat(bumped, L" ");
+    SetWindowTextW(w, bumped);
+    SetWindowTextW(w, title);
+}
+static void tsEnsureTaskbarButton(HWND w) {
+    if (!w || !IsWindow(w)) return;
+    if (GetForegroundWindow() != w) {
+        const DWORD fgTid = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
+        const DWORD myTid = GetCurrentThreadId();
+        const BOOL attached = (fgTid && fgTid != myTid)
+                              ? AttachThreadInput(myTid, fgTid, TRUE) : FALSE;
+        SetForegroundWindow(w);
+        SetFocus(w);
+        if (attached) AttachThreadInput(myTid, fgTid, FALSE);
+    }
+    const LONG_PTR ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
+    if (!(ex & WS_EX_APPWINDOW)) {
+        SetWindowLongPtrW(w, GWL_EXSTYLE, ex | WS_EX_APPWINDOW);
+        SetWindowPos(w, nullptr, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE |
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    tsAnnounceToTaskbar(w);
+    g_tbNag = 12;
+}
+static void tsReplayActivation(HWND panel, bool force) {
+    if (!panel || !IsWindow(panel) || !IsWindowVisible(panel)
+        || IsIconic(panel) || g_hwnd != panel) return;
+    if (GetForegroundWindow() != panel) {
+        if (!force) return;
+        const DWORD fgTid = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
+        const DWORD myTid = GetCurrentThreadId();
+        const BOOL attached = (fgTid && fgTid != myTid)
+                              ? AttachThreadInput(myTid, fgTid, TRUE) : FALSE;
+        SetForegroundWindow(panel);
+        SetFocus(panel);
+        if (attached) AttachThreadInput(myTid, fgTid, FALSE);
+        if (GetForegroundWindow() != panel) return;
+    }
+    const HWND proxy = CreateWindowExW(WS_EX_TOOLWINDOW, L"static", L"",
+                                       WS_POPUP, -32000, -32000, 1, 1,
+                                       nullptr, nullptr,
+                                       GetModuleHandleA(nullptr), nullptr);
+    if (!proxy) return;
+    ShowWindow(proxy, SW_SHOWNOACTIVATE);
+    SetForegroundWindow(proxy);
+    Sleep(40);
+    SetForegroundWindow(panel);
+    SetFocus(panel);
+    DestroyWindow(proxy);
+}
+void guiRestoreWindow() {
+    if (!guiCreateRealWindow()) return;
+    g_userShown = true;
+    const bool wasHidden = !IsWindowVisible(g_hwnd);
+    ShowWindow(g_hwnd, IsIconic(g_hwnd) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(g_hwnd);
+    tsEnsureTaskbarButton(g_hwnd);
+    if (wasHidden) {
+        g_tbCycle = 2; g_tbForce = true;
+        InvalidateRect(g_hwnd, nullptr, TRUE);
+        UpdateWindow(g_hwnd);
+    }
+    guiClampToWorkArea(g_hwnd);
+    SetWindowPos(
+      g_hwnd, NULL,
+      0, 0, 0, 0,
+      SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+      SWP_NOACTIVATE
+    );
+    SetTimer(g_hwnd, 1, 250, nullptr);
+}
+static void guiHideToTray(HWND w) {
+    guiCaptureWindowPos(w);
+    if (g_micCalState.load(std::memory_order_acquire) == 0) KillTimer(w, 1);
+    trayAdd();
+    ShowWindow(w, SW_HIDE);
+}
+static HDC     g_frmDc = nullptr;
+static HBITMAP g_frmBm = nullptr, g_frmBmOld = nullptr;
+static int     g_frmW = 0, g_frmH = 0;
+static void*   g_frmBits = nullptr;
+static void guiFrameBufRelease() {
+    if (g_frmBmOld) { SelectObject(g_frmDc, g_frmBmOld); g_frmBmOld = nullptr; }
+    if (g_frmBm)    { DeleteObject(g_frmBm);             g_frmBm    = nullptr; }
+    if (g_frmDc)    { DeleteDC(g_frmDc);                 g_frmDc    = nullptr; }
+    g_frmBits = nullptr;
+    g_frmW = 0; g_frmH = 0;
+}
+static bool guiFrameBufEnsure(int w, int h) {
+    if (g_frmDc && w == g_frmW && h == g_frmH) return true;
+    guiFrameBufRelease();
+    HDC sdc = GetDC(nullptr);
+    g_frmDc = CreateCompatibleDC(sdc);
+    BITMAPV5HEADER bi = {};
+    bi.bV5Size        = sizeof(bi);
+    bi.bV5Width       = w;
+    bi.bV5Height      = -h;
+    bi.bV5Planes      = 1;
+    bi.bV5BitCount    = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask     = 0x00FF0000;
+    bi.bV5GreenMask   = 0x0000FF00;
+    bi.bV5BlueMask    = 0x000000FF;
+    bi.bV5AlphaMask   = 0xFF000000;
+    g_frmBm = CreateDIBSection(sdc, (BITMAPINFO*)&bi, DIB_RGB_COLORS,
+                               &g_frmBits, nullptr, 0);
+    ReleaseDC(nullptr, sdc);
+    if (!g_frmDc || !g_frmBm) { guiFrameBufRelease(); return false; }
+    g_frmBmOld = (HBITMAP)SelectObject(g_frmDc, g_frmBm);
+    g_frmW = w; g_frmH = h;
+    return true;
+}
+static std::string tsMidTrunc(const std::string& s, size_t maxChars) {
+    if (s.size() <= maxChars) return s;
+    const size_t keep = maxChars > 3 ? (maxChars - 3) / 2 : 1;
+    return s.substr(0, keep) + "..." + s.substr(s.size() - keep, keep);
+}
+static int  g_dwmDark = 1;
+static bool guiThemeWantsLight() {
+    const COLORREF c = guic::cBg;
+    const int r = GetRValue(c), g = GetGValue(c), b = GetBValue(c);
+    const int mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    const int mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+    return (mx + mn) / 2 > 128;
+}
+static void guiApplyDwmMode() {
+    const int prev = g_dwmDark;
+    g_dwmDark = guiThemeWantsLight() ? 0 : 1;
+    if (!g_hwnd) return;
+    typedef HRESULT (WINAPI *TS_DWMSA)(HWND, DWORD, LPCVOID, DWORD);
+    const TS_DWMSA dwmSet = (TS_DWMSA)GetProcAddress(
+        LoadLibraryA("dwmapi.dll"), "DwmSetWindowAttribute");
+    if (dwmSet) {
+        if (FAILED(dwmSet(g_hwnd, 20  ,
+                          &g_dwmDark, sizeof(g_dwmDark)))) {
+            dwmSet(g_hwnd, 19, &g_dwmDark, sizeof(g_dwmDark));
+        }
+    }
+    if (prev == g_dwmDark) return;
+    SetWindowPos(g_hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                 SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    const bool live = (GetActiveWindow() == g_hwnd ||
+                       GetForegroundWindow() == g_hwnd);
+    SendMessageW(g_hwnd, WM_NCACTIVATE, live ? FALSE : TRUE, 0);
+    SendMessageW(g_hwnd, WM_NCACTIVATE, live ? TRUE : FALSE, 0);
+}
+static void guiPaintFrame(HDC dc, int cw, int ch) {
+    const RECT full = { 0, 0, cw, ch };
+    FillRect(dc, &full, g_brBg);
+    const RECT panel = { S(12), KPANEL_T, S(866), KPANEL_B };
+    FillRect(dc, &panel, g_brPanel);
+    FrameRect(dc, &panel, g_brPanel2);
+    Gdiplus::Graphics g(dc);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+    char vbuf[640];
+    snprintf(vbuf, sizeof(vbuf), "v%s |  %s",
+             TWS_VERSION, tsMidTrunc(g_guiIniPath, (size_t)S(89)).c_str());
+    const RECT ver = { S(300), S(8), S(866), S(30) };
+    guiAAString(g, dc, ver, vbuf, guic::cDim, g_fSml, 2);
+    char stb[512] = "";
+    if (g_hwnd) GetDlgItemTextA(g_hwnd, IDC_STATUS, stb, (int)sizeof(stb));
+    {
+        const char* p = stb;
+        for (int row = 0; row < 3; ++row) {
+            const char* nl = strchr(p, '\n');
+            std::string r(p, nl ? (size_t)(nl - p) : strlen(p));
+            const RECT stc = { S(14), S(554 + 18 * row), S(866), S(554 + 18 * row + 18) };
+            guiAAString(g, dc, stc, r.c_str(), guic::cAccent, g_fMono, 1);
+            if (!nl) break;
+            p = nl + 1;
+        }
+    }
+    const RECT kbr = { S(14), KLOG_BOTTOM, S(552), KCLI_H };
+    guiAAString(g, dc, kbr,
+                "tab = next ctl   ctrl+tab = page   +shift = backwards   space = on/off   arrows = sliders/dials",
+                guic::cDim, g_fSml, 1);
+    guiWatermark(g);
+}
+static bool anySliderDragging() {
+    for (std::map<HWND, Sld>::const_iterator it = g_sld.begin(); it != g_sld.end(); ++it)
+        if (it->second.drag) return true;
+    for (std::map<HWND, Dial>::const_iterator it = g_dial.begin(); it != g_dial.end(); ++it)
+        if (it->second.drag) return true;
+    return false;
+}
+static bool guiIsToggle(int id) {
+    switch (id) {
+        case IDC_TGL_STARTUP:
+        case IDC_TGL_CHIMES:
+        case IDC_MIC_TOGGLE:
+            return true;
+    }
+    return false;
+}
+static LRESULT CALLBACK guiWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_taskbarCreated && msg == g_taskbarCreated) {
+        if (w == g_nid.hWnd) {
+            trayRemove();
+            trayAdd();
+        }
+        return 0;
+    }
+    switch (msg) {
+    case WM_DPICHANGED: {
+        g_dpi96 = (UINT)HIWORD(wp);
+        guiApplyDpi();
+        const RECT* sug = (const RECT*)lp;
+        SetWindowPos(w, nullptr, sug->left, sug->top,
+                     sug->right - sug->left, sug->bottom - sug->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        guiMakeFonts();
+        guiStripGpuRelease();
+        tsRelayoutChildren();
+        RedrawWindow(w, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        return 0; }
+    case WM_SYSCOMMAND: {
+        if (menusHandleCommand(w, (int)wp)) return 0;
+        break; }
+    case WM_DISPLAYCHANGE:
+        guiClampToWorkArea(w);
+        break;
+    case WM_ENDSESSION:
+        if (wp) {
+            trayRemove();
+            guiCaptureWindowPos(w);
+            if (g_engState.load() != 0) { g_engState.store(3); g_run.store(false); }
+        }
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(w, &ps);
+        if (!IsIconic(w)) {
+        RECT crc; GetClientRect(w, &crc);
+        const int cw = crc.right, ch = crc.bottom;
+        if (guiFrameBufEnsure(cw, ch)) {
+            guiPaintFrame(g_frmDc, cw, ch);
+            static bool s_firstFrameLogged = false;
+            if (!s_firstFrameLogged) {
+                s_firstFrameLogged = true;
+                const COLORREF px = GetPixel(g_frmDc, cw / 2, ch / 2);
+                tlog("[twinspeak] gui           : first buffered frame -- center RGB %02x%02x%02x, theme bg RGB %02x%02x%02x\n",
+                     GetRValue(px), GetGValue(px), GetBValue(px),
+                     GetRValue(guic::cBg), GetGValue(guic::cBg), GetBValue(guic::cBg));
+            }
+            BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top,
+                   ps.rcPaint.right - ps.rcPaint.left, ps.rcPaint.bottom - ps.rcPaint.top,
+                   g_frmDc, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+        } else {
+            guiPaintFrame(dc, cw, ch);
+        }
+        }
+        EndPaint(w, &ps);
+        return 0; }
+    case WM_ERASEBKGND: {
+        HDC edc = (HDC)wp;
+        RECT er;
+        if (edc && GetClipBox(edc, &er) != ERROR) {
+            HBRUSH br = g_brBg;
+            if (!br) br = CreateSolidBrush(guic::cBg);
+            FillRect(edc, &er, br);
+            if (br != g_brBg) DeleteObject(br);
+        }
+        return 1; }
+    case WM_CTLCOLORBTN: {
+        return (LRESULT)GetStockObject(NULL_BRUSH); }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wp;
+        const int id = GetDlgCtrlID((HWND)lp);
+        SetBkMode(dc, TRANSPARENT);
+        if (id == IDC_STATUS) { SetTextColor(dc, guic::cAccent); return (LRESULT)g_brBg; }
+        if (id == IDC_MIC_STATUS) { SetTextColor(dc, guic::cAccent); return (LRESULT)g_brPanel; }
+        if (id >= 600 && id <= 611) {
+            SetTextColor(dc, guic::cText);
+            return (LRESULT)g_brPanel;
+        }
+        SetTextColor(dc, guic::cDim);
+        return (LRESULT)g_brPanel; }
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)wp;
+        SetBkMode(dc, OPAQUE);
+        SetBkColor(dc, guic::cPanel2);
+        SetTextColor(dc, guic::cText);
+        return (LRESULT)g_brPanel2; }
+    case WM_CTLCOLORLISTBOX: {
+        HDC dc = (HDC)wp;
+        SetBkMode(dc, OPAQUE);
+        SetBkColor(dc, guic::cPanel2);
+        SetTextColor(dc, guic::cText);
+        return (LRESULT)g_brPanel2; }
+    case WM_DRAWITEM: {
+        const DRAWITEMSTRUCT* d = (const DRAWITEMSTRUCT*)lp;
+        const RECT rc = d->rcItem;
+        const int id = (int)d->CtlID;
+        const int bw = rc.right - rc.left, bh = rc.bottom - rc.top;
+        HDC dc = guiBtnBufEnsure(bw, bh);
+        if (!dc) dc = d->hDC;
+        char txt[128];
+        GetWindowTextA(d->hwndItem, txt, sizeof(txt));
+        const bool pressed = (d->itemState & ODS_SELECTED) != 0;
+        const bool onPage = !((id >= IDC_TAB0 && id <= IDC_TAB0 + kTabCount - 1) ||
+                              id == IDC_START  || id == IDC_APPLY ||
+                              id == IDC_SAVE   || id == IDC_TICK  ||
+                              id == IDC_THEME  || id == IDC_SAVLOG);
+        FillRect(dc, &rc, onPage ? g_brPanel : g_brBg);
+        Gdiplus::Graphics g(dc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+        const Gdiplus::Rect grc(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top);
+        if (guiIsToggle(id)) {
+            const bool on = g_tog[id];
+            Gdiplus::GraphicsPath* p = guiRoundPath(grc, 10);
+            Gdiplus::Pen        pb(GCol(on ? guic::cAccent : guic::cLine), 1.0f);
+            if (on) {
+                Gdiplus::SolidBrush fb(GCol(pressed ? guic::cAccentDk : guic::cAccent));
+                g.FillPath(&fb, p);
+            }
+            g.DrawPath(&pb, p);
+            delete p;
+            guiAAString(g, dc, rc, on ? "ON" : "OFF", on ? guic::cOnText : guic::cText,
+                        g_fUIb, 0);
+            if (d->itemState & ODS_FOCUS) {
+                Gdiplus::Pen fp(GCol(guic::cAccent), 1.0f);
+                fp.SetDashStyle(Gdiplus::DashStyleDash);
+                g.DrawRectangle(&fp, Gdiplus::Rect(2, 2, bw - 4, bh - 4));
+            }
+            if (dc != d->hDC)
+                BitBlt(d->hDC, rc.left, rc.top, bw, bh, dc, 0, 0, SRCCOPY);
+            return TRUE;
+        }
+        if (id == IDC_START) {
+            const int st = g_engState.load();
+            Gdiplus::GraphicsPath* p = guiRoundPath(grc, 8);
+            if (st == 0) {
+                Gdiplus::SolidBrush fb(GCol(pressed ? guic::cAccentDk : guic::cAccent));
+                Gdiplus::Pen        pb(GCol(guic::cAccent), 1.0f);
+                g.FillPath(&fb, p);
+                g.DrawPath(&pb, p);
+                delete p;
+                guiAAString(g, dc, rc, "START ENGINE", guic::cOnText, g_fUIb, 0);
+            } else if (st == 2) {
+                Gdiplus::Pen        pb(GCol(guic::cStop), 1.0f);
+                g.DrawPath(&pb, p);
+                delete p;
+                guiAAString(g, dc, rc, "STOP ENGINE", guic::cStop, g_fUIb, 0);
+            } else {
+                Gdiplus::Pen        pb(GCol(guic::cLine), 1.0f);
+                g.DrawPath(&pb, p);
+                delete p;
+                guiAAString(g, dc, rc, st == 1 ? "STOP" : "STOPPING...", guic::cDim,
+                            g_fUIb, 0);
+            }
+            if (d->itemState & ODS_FOCUS) {
+                Gdiplus::Pen fp(GCol(guic::cAccent), 1.0f);
+                fp.SetDashStyle(Gdiplus::DashStyleDash);
+                g.DrawRectangle(&fp, Gdiplus::Rect(2, 2, bw - 4, bh - 4));
+            }
+            if (dc != d->hDC)
+                BitBlt(d->hDC, rc.left, rc.top, bw, bh, dc, 0, 0, SRCCOPY);
+            return TRUE;
+        }
+        Gdiplus::GraphicsPath* p = guiRoundPathInset(grc, 6, 1);
+        if (pressed) {
+            Gdiplus::SolidBrush fb(GCol(guic::cPanelHi));
+            g.FillPath(&fb, p);
+        }
+        Gdiplus::Pen        pb(GCol(pressed ? guic::cPanelHi : guic::cLine), 1.0f);
+        g.DrawPath(&pb, p);
+        delete p;
+        guiAAString(g, dc, rc, txt, guic::cText, g_fUIb, 0);
+        if (d->itemState & ODS_FOCUS) {
+            Gdiplus::Pen fp(GCol(guic::cAccent), 1.0f);
+            fp.SetDashStyle(Gdiplus::DashStyleDash);
+            g.DrawRectangle(&fp, Gdiplus::Rect(2, 2, bw - 4, bh - 4));
+        }
+        if (dc != d->hDC)
+            BitBlt(d->hDC, rc.left, rc.top, bw, bh, dc, 0, 0, SRCCOPY);
+        return TRUE; }
+    case WM_COMMAND: {
+        const int id = LOWORD(wp), code = HIWORD(wp);
+        if (code == CBN_SELCHANGE && id == IDC_MIC_LEG) {
+            const LRESULT sel = SendMessageA(GetDlgItem(w, IDC_MIC_LEG), CB_GETCURSEL, 0, 0);
+            if (sel >= 0 && sel < 3) {
+                g_micCalLegSel = (int)sel;
+                if (HWND m = GetDlgItem(w, IDC_MIC_METER)) InvalidateRect(m, nullptr, FALSE);
+                char b[96];
+                snprintf(b, sizeof(b), "leg%d selected -- %s", g_micCalLegSel + 1,
+                         g_micCalLegSel == 0 ? "mains"
+                       : g_micCalLegSel == 1 ? "center" : "rears");
+                SetDlgItemTextA(w, IDC_MIC_STATUS, b);
+            }
+            return 0;
+        }
+        if (code != BN_CLICKED) break;
+        if (guiIsToggle(id)) {
+            g_tog[id] = !g_tog[id];
+            guiRepaint(w, id);
+            if (id == IDC_MIC_TOGGLE) {
+                g_cfg.legCalOn = g_tog[id];
+                if (g_engState.load() == 0) legCalEqInit();
+                guiSaveIni();
+                guiSetStatus(w, g_engState.load() == 0
+                    ? (g_tog[id] ? "leg correction ON"
+                                 : "leg correction OFF")
+                    : "saved -- APPLY + RESTART to apply the leg correction change");
+                if (HWND m = GetDlgItem(w, IDC_MIC_METER)) InvalidateRect(m, nullptr, FALSE);
+                return 0;
+            }
+            if (id == IDC_TGL_STARTUP) {
+                guiSyncAutostart(w, g_tog[id]);
+            }
+            return 0;
+        }
+        if (id >= IDC_TAB0 && id <= IDC_TAB0 + kTabCount - 1) { guiShowPage(w, id - IDC_TAB0); return 0; }
+        if (menusHandleCommand(w, id)) return 0;
+        switch (id) {
+            case IDC_START:
+                if (g_engState.load() == 0) guiStartEngine(w); else guiStopEngine();
+                return 0;
+            case IDC_SAVE: {
+                cfgFromControls(w); cfgSanitize();
+                guiSetStatus(w, guiSaveIni() ? "ini saved" : "ini save FAILED");
+                return 0; }
+            case IDC_SAVLOG: {
+                char path[MAX_PATH];
+                {
+                    const size_t ds = g_guiIniPath.find_last_of("\\/");
+                    snprintf(path, MAX_PATH, "%s\\twinspeak-diagnosis.log",
+                             ds == std::string::npos ? "." : g_guiIniPath.substr(0, ds).c_str());
+                }
+                OPENFILENAMEA of;
+                memset(&of, 0, sizeof(of));
+                of.lStructSize = sizeof(of);
+                of.hwndOwner   = w;
+                of.lpstrFilter = "Log files (*.log)\0*.log\0All files (*.*)\0*.*\0";
+                of.lpstrFile   = path;
+                of.nMaxFile    = MAX_PATH;
+                of.lpstrDefExt = "log";
+                of.lpstrTitle  = "Download log for diagnosis";
+                of.Flags       = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+                if (GetSaveFileNameA(&of)) {
+                    EnterCriticalSection(&g_logCS);
+                    const std::string snap = g_logRing;
+                    std::string hl = g_lastHealth;
+                    LeaveCriticalSection(&g_logCS);
+                    for (size_t i = 0; i < hl.size(); ++i)
+                        if (hl[i] == '\n') hl[i] = ' ';
+                    SYSTEMTIME st;
+                    GetLocalTime(&st);
+                    bool ok = false;
+                    FILE* f = fopen(path, "w");
+                    if (f) {
+                        fprintf(f, "; twinspeak %s diagnosis log -- %04u-%02u-%02u %02u:%02u:%02u\r\n",
+                                TWS_VERSION, (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay,
+                                (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond);
+                        fprintf(f, "; last health line: %s\r\n", hl.c_str());
+                        for (size_t i = 0; i < snap.size(); ++i) {
+                            if (snap[i] == '\r') continue;
+                            if (snap[i] == '\n') fputs("\r\n", f);
+                            else fputc(snap[i], f);
+                        }
+                        fclose(f);
+                        ok = true;
+                    }
+                    guiSetStatus(w, ok ? "diagnosis log saved" : "diagnosis log save FAILED");
+                }
+                return 0; }
+            case IDC_TICK: {
+                if (g_engState.load() == 0) {
+                    guiSetStatus(w, "tick test: start the engine first");
+                    return 0;
+                }
+                char iniDir[MAX_PATH];
+                {
+                    const size_t ds = g_guiIniPath.find_last_of("\\/");
+                    snprintf(iniDir, MAX_PATH, "%s",
+                             ds == std::string::npos ? "." : g_guiIniPath.substr(0, ds).c_str());
+                }
+                const std::string wav = tickWavPath(iniDir);
+                if (GetFileAttributesA(wav.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                    if (!tickWavWrite(wav)) {
+                        guiSetStatus(w, "tick test: cannot write twinspeak-tick-0db.wav");
+                        tlog("[twinspeak] tick test  : CANNOT write \"%s\" -- not opened\n",
+                             wav.c_str());
+                        return 0;
+                    }
+                    tlog("[twinspeak] tick test  : generated \"%s\" (48 kHz, 8ch, 16-bit PCM,\n"
+                         "                            120 bpm, 8 beats, FL/FR/FC/LFE, 0 dBFS peak 1.0) -- opening\n",
+                         wav.c_str());
+                } else {
+                    tlog("[twinspeak] tick test  : \"%s\" already generated -- opening\n",
+                         wav.c_str());
+                }
+                ShellExecuteA(w, "open", wav.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                guiSetStatus(w, "tick test: 8ch WAV opened -- one graph, consistent latency");
+                return 0; }
+            case IDC_THEME: {
+                applyTheme(g_theme + 1);
+                cfgFromControls(w); cfgSanitize();
+                const bool thOk = guiSaveIni();
+                guiSetStatus(w, thOk ?
+                    (std::string("theme saved: ") + kThemes[g_theme].name).c_str()
+                    : kThemes[g_theme].name);
+                return 0; }
+            case IDC_APPLY: {
+                const bool wasRunning = g_engState.load() != 0;
+                cfgFromControls(w); cfgSanitize();
+                const bool ok = guiSaveIni();
+                if (wasRunning) {
+                    g_applyRestart = true;
+                    guiStopEngine();
+                    guiSetStatus(w, ok
+                        ? "saved -- restarting the engine..."
+                        : "save FAILED -- restarting with the previous ini");
+                } else {
+                    guiSetStatus(w, ok ? "saved -- START to apply" : "ini save FAILED");
+                }
+                return 0; }
+            case IDC_REFRESH:   guiFillCombos(w);     return 0;
+            case IDC_MIC_RUN: {
+                if (g_micCalState.load(std::memory_order_acquire) == 1) {
+                    guiSetStatus(w, "calibration already running...");
+                    return 0;
+                }
+                if (g_engState.load() != 0) {
+                    guiSetStatus(w, "stop the engine first -- calibration needs the leg's speaker");
+                    return 0;
+                }
+                if (MessageBoxA(w,
+                        "This plays 500 ms of white noise from the front speakers, then\n"
+                        "a bass test and a 500 ms sweep through the selected leg's speaker.\n\n"
+                        "Some speakers' frequencies will be LOUD.\n\n"
+                        "Make sure your microphone is away from the computer fan in order for\n"
+                        "calibration to be accurate.\n\n"
+                        "Continue?",
+                        "Calibrate leg", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK)
+                    return 0;
+                if (HWND lc = GetDlgItem(w, IDC_MIC_LEG)) {
+                    const LRESULT sel = SendMessageA(lc, CB_GETCURSEL, 0, 0);
+                    if (sel >= 0 && sel < 3) g_micCalLegSel = (int)sel;
+                }
+                g_micCalRunLeg = g_micCalLegSel;
+                char dev[256] = "";
+                if (HWND cb = GetDlgItem(w, IDC_MIC_DEV))
+                    GetWindowTextA(cb, dev, sizeof(dev));
+                g_micCalDevNeedle = dev;
+                g_cfg.legCalMic = dev;
+                g_micCalResult = MicCalResult();
+                g_micCalProg.store(0);
+                g_micCalState.store(1, std::memory_order_release);
+                guiSetStatus(w, "calibrating leg -- white noise, bass test, then 500 ms sweep");
+                if (HWND m = GetDlgItem(w, IDC_MIC_METER)) InvalidateRect(m, nullptr, FALSE);
+                HANDLE h = CreateThread(nullptr, 0, micCalThread, nullptr, 0, nullptr);
+                if (h) CloseHandle(h);
+                else {
+                    g_micCalState.store(0);
+                    guiSetStatus(w, "calibration thread failed to start");
+                }
+                return 0; }
+        }
+        break; }
+    case WM_HSCROLL: {
+        const int id = GetDlgCtrlID((HWND)lp);
+        if (id >= IDC_DIAL_L && id <= IDC_DIAL_SR) {
+            const int k = id - IDC_DIAL_L;
+            float* dst[8] = { &g_cfg.gainL, &g_cfg.gainR, &g_cfg.gainRl, &g_cfg.gainRr,
+                              &g_cfg.gainLfe, &g_cfg.gainCenter, &g_cfg.gainSl, &g_cfg.gainSr };
+            *dst[k] = dialGetPos((HWND)lp) * 0.01f;
+            char b[64];
+            snprintf(b, 64, "%s = %g (live)", kDialNames[k], *dst[k]);
+            guiSetStatus(w, b);
+        }
+        return 0; }
+    case WM_GETMINMAXINFO: {
+        if (!(GetWindowLongPtrW(w, GWL_STYLE) & WS_CAPTION)) break;
+        RECT rc = { 0, 0, KCLI_W, KCLI_H };
+        AdjustWindowRectEx(&rc, (DWORD)GetWindowLongPtrW(w, GWL_STYLE), FALSE, 0);
+        MINMAXINFO* mmi = (MINMAXINFO*)lp;
+        mmi->ptMaxTrackSize.x = mmi->ptMinTrackSize.x = rc.right - rc.left;
+        mmi->ptMaxTrackSize.y = mmi->ptMinTrackSize.y = rc.bottom - rc.top;
+        return 0; }
+    case WM_TIMER: {
+        if (g_tbCycle > 0 && --g_tbCycle == 0) {
+            tsReplayActivation(w, g_tbForce);
+            g_tbForce = false;
+        }
+        if (g_tbNag > 0) {
+            --g_tbNag;
+            if (IsWindowVisible(w)) tsAnnounceToTaskbar(w);
+        }
+        if (wp == 3) {
+            if (!g_trayVisible) trayAdd();
+            if (g_trayVisible) KillTimer(w, 3);
+            return 0;
+        }
+        if (wp == 2) {
+            HWND ts = GetDlgItem(w, IDC_TABSTRIP);
+            if (g_tabAnimStart &&
+                GetTickCount64() - g_tabAnimStart < (ULONGLONG)KTAB_FADE_MS) {
+                if (ts) InvalidateRect(ts, nullptr, FALSE);
+            } else {
+                KillTimer(w, 2);
+                if (g_fadePeriod) { timeEndPeriod(1); g_fadePeriod = false; }
+                g_tabAnimStart = 0;
+                if (ts) InvalidateRect(ts, nullptr, TRUE);
+            }
+            return 0;
+        }
+        if (g_micCalState.load(std::memory_order_acquire) == 1) {
+            static int lastProg = -1;
+            const int pr = g_micCalProg.load(std::memory_order_relaxed);
+            if (pr != lastProg) {
+                lastProg = pr;
+                char b[96];
+                snprintf(b, sizeof(b), "calibrating leg... %d%%", pr);
+                guiSetStatus(w, b);
+                if (HWND m = GetDlgItem(w, IDC_MIC_METER)) InvalidateRect(m, nullptr, FALSE);
+            }
+        } else if (g_micCalState.load(std::memory_order_acquire) == 2) {
+            g_micCalState.store(0, std::memory_order_relaxed);
+            const MicCalResult r = g_micCalResult;
+            const int runLeg = (g_micCalRunLeg >= 0 && g_micCalRunLeg < 3) ? g_micCalRunLeg : 0;
+            if (r.valid) {
+                for (int b = 0; b < TS_BASS_BANDS; ++b)
+                    g_cfg.legCalDb[runLeg][b] = (b < kMicCalBassCount && r.bassCorrOk[b])
+                                               ? r.bassCorrDb[b] : 0.0f;
+                for (int i = 0; i < TS_MIC_BANDS; ++i)
+                    g_cfg.legCalDb[runLeg][TS_BASS_BANDS + i] = r.corrDb[i];
+                if (r.avgValid)
+                    for (int i = 0; i < TS_MIC_BANDS; ++i) g_cfg.calAvgDb[i] = r.avgDb[i];
+                g_cfg.legCalBands = TS_EQ_BANDS;
+                g_cfg.legCalVer = kLegCalVer;
+                g_cfg.legCalOn = true;
+                g_tog[IDC_MIC_TOGGLE] = true;
+                guiRepaint(w, IDC_MIC_TOGGLE);
+                if (g_engState.load() == 0) legCalEqInit();
+            }
+            guiSaveIni();
+            char b1[224], b2[200], b[448];
+            if (r.valid)
+                snprintf(b1, sizeof(b1), "leg%d calibrated: %s -- inverse EQ saved (start engine to apply)",
+                         runLeg + 1, r.msg);
+            else
+                snprintf(b1, sizeof(b1), "calibration failed: %s",
+                         r.msg[0] ? r.msg : "no usable signal");
+            b2[0] = '\0';
+            if (r.valid && r.bassValid) {
+                size_t p = (size_t)snprintf(b2, sizeof(b2), "bass test vs 200 Hz:");
+                for (int bb = 0; bb < TS_BASS_BANDS && p < sizeof(b2); ++bb) {
+                    const int w = snprintf(b2 + p, sizeof(b2) - p, " %.0f %+.1f",
+                                           TS_BASS_HZ[bb], (double)r.bassDb[bb]);
+                    if (w > 0) p += (size_t)w;
+                }
+                if (p < sizeof(b2))
+                    snprintf(b2 + p, sizeof(b2) - p, " dB (bass EQ applied)");
+            }
+            if (b2[0]) snprintf(b, sizeof(b), "%s\n%s", b1, b2);
+            else       snprintf(b, sizeof(b), "%s", b1);
+            SetDlgItemTextA(w, IDC_MIC_STATUS, b);
+            guiSetStatus(w, b1);
+            tlog("[twinspeak] mic cal     : %s%s%s\n", b1, b2[0] ? " | " : "", b2);
+            if (HWND m = GetDlgItem(w, IDC_MIC_METER)) InvalidateRect(m, nullptr, FALSE);
+            if (!IsWindowVisible(w)) KillTimer(w, 1);
+        }
+        if (g_engThread && WaitForSingleObject(g_engThread, 0) == WAIT_OBJECT_0) {
+            CloseHandle(g_engThread);
+            g_engThread = nullptr;
+            guiRepaint(w, IDC_START);
+        }
+        static const char* stName[4] = { "engine stopped", "engine started",
+                                         "engine RUNNING", "engine stopping..." };
+        std::string s = stName[g_engState.load()];
+        if (g_engState.load() == 0 && g_engRC.load() != 0) {
+            char eb[32];
+            snprintf(eb, sizeof(eb), " (exit code %d)", g_engRC.load());
+            s += eb;
+        }
+        EnterCriticalSection(&g_logCS);
+        const std::string health = g_lastHealth;
+        LeaveCriticalSection(&g_logCS);
+        if (!health.empty()) {
+            std::string r2, r3;
+            size_t pos = 0;
+            int fi = 0;
+            while (pos <= health.size() && fi < 8) {
+                size_t sep = health.find(" | ", pos);
+                const size_t end = (sep == std::string::npos) ? health.size() : sep;
+                const std::string fld = health.substr(pos, end - pos);
+                if (fi < 4) { if (fi) r2 += " | "; r2 += fld; }
+                else        { if (fi > 4) r3 += " | "; r3 += fld; }
+                ++fi;
+                if (sep == std::string::npos) break;
+                pos = sep + 3;
+            }
+            s += "\n"; s += r2;
+            s += "\n"; s += r3;
+        }
+        static std::string s_lastStatus;
+        if (s != s_lastStatus && !anySliderDragging()) {
+            s_lastStatus = s;
+            guiSetStatus(w, s.c_str());
+        }
+        return 0; }
+    case WM_APP + 2: {
+        if (g_engThread) {
+            if (WaitForSingleObject(g_engThread, 250) == WAIT_OBJECT_0) {
+                CloseHandle(g_engThread);
+                g_engThread = nullptr;
+            }
+        }
+        guiRepaint(w, IDC_START);
+        if (g_applyRestart) {
+            g_applyRestart = false;
+            if (g_hwnd && IsWindow(g_hwnd)) guiStartEngine(g_hwnd);
+        }
+        return 0; }
+    case WM_APP + 3: {
+        if (lp == WM_LBUTTONUP || lp == WM_LBUTTONDBLCLK) {
+            guiRestoreWindow();
+        } else if (lp == WM_RBUTTONUP) {
+            menusShowTray(g_hwnd);
+        }
+        return 0; }
+    case WM_APP + 4:
+        if (g_startTray && !g_userShown && withinLogonWindow(kBootWindowMs))
+            return 0;
+        guiRestoreWindow();
+        return 0;
+    case WM_APP + 5: {
+        if (!g_userShown) {
+            if (g_cfg.startupEngine && g_engState.load() == 0)
+                guiStartEngine(w);
+            trayAdd();
+            ShowWindow(w, SW_HIDE);
+        }
+        return 0; }
+    case WM_APP + 6: {
+        trayRemove();
+        if (g_engState.load() != 0) guiStopEngine();
+        guiCaptureWindowPos(g_hwnd);
+        DestroyWindow(g_hwnd ? g_hwnd : w);
+        return 0; }
+    case WM_CLOSE:
+        if (w == g_trayWnd) return 0;
+        guiHideToTray(w);
+        trayBalloon("TwinSpeak is now in system tray.");
+        return 0;
+    case WM_DESTROY:
+        trayRemove();
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(w, msg, wp, lp);
+}
+int guiMain(const std::string& iniPath, bool startTray) {
+    g_guiIniPath = iniPath;
+    g_startTray  = startTray;
+    g_logSink = guiLogSink;
+    FreeConsole();
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES };
+    InitCommonControlsEx(&icc);
+    HANDLE mutex = CreateMutexA(nullptr, TRUE, "Local\\twinspeak.instance");
+    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (startTray) {
+            for (int i = 0; i < 20; ++i) {
+                if (HWND other = FindWindowA("twinspeak.control", nullptr)) {
+                    if (IsWindowVisible(other)) {
+                        DWORD_PTR res = 0;
+                        SendMessageTimeoutA(other, WM_APP + 5, 0, 0,
+                                            SMTO_ABORTIFHUNG, 4000, &res);
+                    }
+                    break;
+                }
+                Sleep(50);
+            }
+            CloseHandle(mutex);
+            return 0;
+        }
+        for (int i = 0; i < 20; ++i) {
+            if (HWND other = FindWindowA("twinspeak.control", nullptr)) {
+                if (withinLogonWindow(kBootWindowMs) && !IsWindowVisible(other)) {
+                    CloseHandle(mutex);
+                    return 0;
+                }
+                {
+                    typedef BOOL (WINAPI *TS_ASFW)(DWORD);
+                    HMODULE u32 = GetModuleHandleA("user32.dll");
+                    if (!u32) u32 = LoadLibraryA("user32.dll");
+                    const TS_ASFW allowFg =
+                        u32 ? (TS_ASFW)(void*)GetProcAddress(
+                                  u32, "AllowSetForegroundWindow")
+                            : nullptr;
+                    DWORD otherPid = 0;
+                    GetWindowThreadProcessId(other, &otherPid);
+                    if (allowFg && otherPid) allowFg(otherPid);
+                }
+                DWORD_PTR res = 0;
+                if (SendMessageTimeoutA(other, WM_APP + 4, 0, 0,
+                                        SMTO_ABORTIFHUNG, 4000, &res)) {
+                    CloseHandle(mutex);
+                    return 0;
+                }
+                break;
+            }
+            Sleep(50);
+        }
+        MessageBoxA(nullptr,
+                    "TidyVision TwinSpeak is already running.\n\n"
+                    "Bring it up:  click its tray icon (or launch it again).\n\n"
+                    "Stop it cleanly (removes the tray icon):\n"
+                    "  right-click the tray icon -> Exit\n"
+                    "  twinspeak.exe --exit\n\n"
+                    "Avoid taskkill /F -- it leaves a stale tray icon behind.",
+                    "TidyVision TwinSpeak", MB_ICONINFORMATION);
+        CloseHandle(mutex);
+        return 1;
+    }
+    if (!loadIni(iniPath.c_str())) writeTemplate(iniPath.c_str());
+    guiInitDpi();
+    if (!startTray && g_cfg.startupEngine && withinLogonWindow(kBootWindowMs)) {
+        tlog("[twinspeak] gui           : plain launch inside the logon window -- running it as the\n");
+        tlog("                            startup instance (tray-only, startup engine)\n");
+        startTray    = true;
+        g_startTray  = true;
+    }
+    guiMakeGdi();
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)))
+        tlog("[twinspeak] gui           : COM init failed -- the taskbar slot falls back to shell timing\n");
+    {
+        Gdiplus::GdiplusStartupInput sin_;
+        Gdiplus::GdiplusStartup(&g_gdipToken, &sin_, nullptr);
+    }
+    g_taskbarCreated = RegisterWindowMessageA("TaskbarCreated");
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = guiWndProc;
+    wc.hInstance = GetModuleHandleA(nullptr);
+    wc.hIcon = (HICON)LoadImageA(wc.hInstance, MAKEINTRESOURCEA(1), IMAGE_ICON,
+                                 GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON),
+                                 LR_DEFAULTSIZE);
+    if (!wc.hIcon) wc.hIcon = LoadIconA(nullptr, IDI_APPLICATION);
+    wc.hIconSm = (HICON)LoadImageA(wc.hInstance, MAKEINTRESOURCEA(1), IMAGE_ICON,
+                                   GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+                                   LR_DEFAULTSIZE | LR_SHARED);
+    if (!wc.hIconSm) wc.hIconSm = wc.hIcon;
+    wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = L"twinspeak.control";
+    if (!RegisterClassExW(&wc)) return 1;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    if (g_startTray) {
+        g_trayWnd = CreateWindowExW(0, L"twinspeak.control",
+                                    L"TwinSpeak Control Panel",
+                                    WS_OVERLAPPED, 0, 0, 0, 0,
+                                    nullptr, nullptr, wc.hInstance, nullptr);
+        if (!g_trayWnd) { if (mutex) CloseHandle(mutex); return 1; }
+        tsAllowUiMessages(g_trayWnd);
+        g_hwnd = g_trayWnd;
+        trayAdd();
+        trayBalloon("Running in the tray -- the engine is starting.\n"
+                    "Click the icon to open the control panel; "
+                    "right-click for Start/Stop and Exit.");
+        tlog("[twinspeak] gui           : tray-only start -- no window exists; double-click the tray icon\n");
+        tlog("                            to build and open the control panel (no taskbar button).\n");
+        if (g_cfg.startupEngine) {
+            tlog("[twinspeak] gui           : startup launch -- auto-starting the engine (startup_engine).\n");
+            guiStartEngine(g_hwnd);
+        }
+    } else {
+        if (!guiCreateRealWindow()) { if (mutex) CloseHandle(mutex); return 1; }
+        ShowWindow(g_hwnd, SW_SHOW);
+        InvalidateRect(g_hwnd, nullptr, TRUE);
+        UpdateWindow(g_hwnd);
+        SetForegroundWindow(g_hwnd);
+        SetActiveWindow(g_hwnd);
+        tsEnsureTaskbarButton(g_hwnd);
+        g_tbCycle = 2;
+        g_tbForce = false;
+        guiClampToWorkArea(g_hwnd);
+        g_userShown = true;
+        trayAdd();
+        tlog("[twinspeak] gui           : START runs the engine in this window; the pane below is its log.\n");
+        tlog("[twinspeak] gui           : closing the window hides it to the tray -- the engine stays up.\n\n");
+    }
+    MSG m;
+    while (GetMessageA(&m, nullptr, 0, 0) > 0) {
+        if (m.message == WM_KEYDOWN && m.wParam == VK_TAB
+            && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            guiShowPage(g_hwnd, (GetKeyState(VK_SHIFT) & 0x8000)
+                                ? (g_tab + kTabCount - 1) % kTabCount : (g_tab + 1) % kTabCount);
+            continue;
+        }
+        if (m.message == WM_KEYDOWN && (m.wParam == VK_RETURN || m.wParam == VK_ESCAPE)
+            && g_hwnd && IsWindow(g_hwnd)) {
+            HWND f = GetFocus();
+            if (f) {
+                char cn[16]; GetClassNameA(f, cn, sizeof(cn));
+                if (m.wParam == VK_RETURN && !strcmp(cn, "Button")) {
+                    SendMessageA(f, BM_CLICK, 0, 0);
+                    continue;
+                }
+                if (m.wParam == VK_ESCAPE && strcmp(cn, "ComboBox") != 0) {
+                    bool comboOpen = false;
+                    for (HWND t = f; t && t != g_hwnd; t = GetParent(t)) {
+                        char cn2[16]; GetClassNameA(t, cn2, sizeof(cn2));
+                        if (!strcmp(cn2, "ComboLBox") ||
+                            (!strcmp(cn2, "ComboBox") &&
+                             SendMessageA(t, CB_GETDROPPEDSTATE, 0, 0))) {
+                            comboOpen = true;
+                            break;
+                        }
+                    }
+                    if (!comboOpen) { PostMessageA(g_hwnd, WM_CLOSE, 0, 0); continue; }
+                }
+            }
+        }
+        if (g_hwnd && IsWindow(g_hwnd) && IsDialogMessageA(g_hwnd, &m)) continue;
+        TranslateMessage(&m);
+        DispatchMessageA(&m);
+    }
+    KillTimer(g_hwnd, 1);
+    guiStopEngineJoin();
+    if (g_gdipToken) { Gdiplus::GdiplusShutdown(g_gdipToken); g_gdipToken = 0; }
+    if (mutex) CloseHandle(mutex);
+    return 0;
+}

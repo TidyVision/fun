@@ -1,4 +1,4 @@
 Open x64 Native Tools Command Prompt for VS 2022 as Administrator and run this:
-cl.exe /EHsc /O2 /std:c++17 /D_CRT_SECURE_NO_WARNINGS /Fe"F:\jerem\NewDownloads\fun\sound\twinspeak\twinspeak.exe" "F:\jerem\NewDownloads\fun\sound\twinspeak\twinspeak.cpp" /link /SUBSYSTEM:WINDOWS /MANIFEST:NO "F:\jerem\NewDownloads\fun\sound\twinspeak\twinspeak.res"
+cl.exe /EHsc /O2 /std:c++17 /D_CRT_SECURE_NO_WARNINGS /Fe"F:\jerem\NewDownloads\fun\sound\twinspeak\twinspeak.exe" "F:\jerem\NewDownloads\fun\sound\twinspeak\main.cpp" "F:\jerem\NewDownloads\fun\sound\twinspeak\ui.cpp" "F:\jerem\NewDownloads\fun\sound\twinspeak\snd.cpp" "F:\jerem\NewDownloads\fun\sound\twinspeak\calib.cpp" "F:\jerem\NewDownloads\fun\sound\twinspeak\conf.cpp" "F:\jerem\NewDownloads\fun\sound\twinspeak\menus.cpp" /link /SUBSYSTEM:WINDOWS /MANIFEST:NO "F:\jerem\NewDownloads\fun\sound\twinspeak\twinspeak.res"
 To RC:
 rc.exe "F:\jerem\NewDownloads\fun\sound\twinspeak\twinspeak.rc"
