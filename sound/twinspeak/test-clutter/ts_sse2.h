@@ -156,6 +156,9 @@ static inline void tsApplyMask8(float* p, size_t frames, const float* mask8)
 //    The scalar twin runs the same recurrence per channel; both are
 //    bit-identical. The upper two lanes stay zero (they give 16-byte aligned
 //    loads without a shuffle).
+//    SetGains also computes an automatic headroom cut (preGain): the largest
+//    magnitude of the whole cascade from 20 Hz to Nyquist. The input is scaled
+//    by 1/max so boosted bands cannot clip; the speaker gets quieter instead.
 // ---------------------------------------------------------------------------
 struct TsMicCalState {
     alignas(16) float z1[TS_MIC_BANDS][4];
@@ -163,6 +166,7 @@ struct TsMicCalState {
     float b0[TS_MIC_BANDS], b1[TS_MIC_BANDS], b2[TS_MIC_BANDS];
     float a1[TS_MIC_BANDS], a2[TS_MIC_BANDS];
     float gainDb[TS_MIC_BANDS];
+    float preGain;
     unsigned char active[TS_MIC_BANDS];
     bool ready;
 };
@@ -170,6 +174,22 @@ static inline void tsMicCalReset(TsMicCalState& st)
 {
     memset(st.z1, 0, sizeof(st.z1));
     memset(st.z2, 0, sizeof(st.z2));
+}
+static inline double tsMicCalMag(const TsMicCalState& st, double w)
+{
+    const double c1 = cos(w), s1 = -sin(w);
+    const double c2 = cos(2.0 * w), s2 = -sin(2.0 * w);
+    double mag = 1.0;
+    for (int s = 0; s < TS_MIC_BANDS; ++s) {
+        if (!st.active[s]) continue;
+        const double nr = (double)st.b0[s] + (double)st.b1[s] * c1 + (double)st.b2[s] * c2;
+        const double ni = (double)st.b1[s] * s1 + (double)st.b2[s] * s2;
+        const double dr = 1.0 + (double)st.a1[s] * c1 + (double)st.a2[s] * c2;
+        const double di = (double)st.a1[s] * s1 + (double)st.a2[s] * s2;
+        const double d  = dr * dr + di * di;
+        if (d > 0.0) mag *= sqrt((nr * nr + ni * ni) / d);
+    }
+    return mag;
 }
 static inline void tsMicCalSetGains(TsMicCalState& st, const float* gainsDb, double rate = 48000.0)
 {
@@ -205,6 +225,17 @@ static inline void tsMicCalSetGains(TsMicCalState& st, const float* gainsDb, dou
         st.a2[s] = (float)(a2 / a0);
         st.active[s] = 1;
     }
+    double maxMag = 1.0;
+    const double fHi = rate * 0.499;
+    if (fHi > 21.0) {
+        const double lr = log(fHi / 20.0);
+        for (int k = 0; k < 1024; ++k) {
+            const double f = 20.0 * exp(lr * (double)k / 1023.0);
+            const double m = tsMicCalMag(st, 6.2831853071795864769 * f / rate);
+            if (m > maxMag) maxMag = m;
+        }
+    }
+    st.preGain = (float)(0.998 / maxMag); // small safety margin below unity
     st.ready = true;
 }
 static inline bool tsMicCalAnyActive(const TsMicCalState& st)
@@ -219,7 +250,7 @@ static inline void tsMicCalProcess2Scalar(float* io, size_t frames, TsMicCalStat
     for (size_t i = 0; i < frames; ++i) {
         float* f = io + i * 2;
         for (int c = 0; c < 2; ++c) {
-            float x = f[c];
+            float x = f[c] * st.preGain;
             for (int s = 0; s < TS_MIC_BANDS; ++s) {
                 if (!st.active[s]) continue;
                 const float t = st.b0[s] * x + st.z1[s][c];
@@ -236,7 +267,7 @@ static inline void tsMicCalProcess2SSE2(float* io, size_t frames, TsMicCalState&
 #if TS_HAVE_SSE2
     for (size_t i = 0; i < frames; ++i) {
         float* f = io + i * 2;
-        __m128 x = _mm_set_ps(0.0f, 0.0f, f[1], f[0]);
+        __m128 x = _mm_mul_ps(_mm_set_ps(0.0f, 0.0f, f[1], f[0]), _mm_set1_ps(st.preGain));
         for (int s = 0; s < TS_MIC_BANDS; ++s) {
             if (!st.active[s]) continue;
             const __m128 b0 = _mm_set1_ps(st.b0[s]);
