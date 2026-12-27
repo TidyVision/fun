@@ -27,15 +27,16 @@ static constexpr double TS_MIC_BAND_HZ[TS_MIC_BANDS] = {
     1000.0, 1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0,
     5000.0, 6300.0, 8000.0, 10000.0, 12500.0, 16000.0, 20000.0
 };
-// Six bass bands below 200 Hz. They are measured by the bass test tones and
-// equalized too; the leg EQ runs all 27 bands in series (bass first).
-static constexpr int TS_BASS_BANDS = 6;
+// Two bass bands below 200 Hz (125, 160 Hz). Frequencies below 120 Hz are
+// left to the subwoofer and are not measured or equalized. The leg EQ runs
+// all 23 bands in series (bass first).
+static constexpr int TS_BASS_BANDS = 2;
 static constexpr double TS_BASS_HZ[TS_BASS_BANDS] = {
-    50.0, 63.0, 80.0, 100.0, 125.0, 160.0
+    125.0, 160.0
 };
 static constexpr int TS_EQ_BANDS = TS_BASS_BANDS + TS_MIC_BANDS;
 static constexpr double TS_EQ_HZ[TS_EQ_BANDS] = {
-    50.0, 63.0, 80.0, 100.0, 125.0, 160.0,
+    125.0, 160.0,
     200.0, 250.0, 315.0, 400.0, 500.0, 630.0, 800.0,
     1000.0, 1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0,
     5000.0, 6300.0, 8000.0, 10000.0, 12500.0, 16000.0, 20000.0
@@ -163,8 +164,8 @@ static inline void tsApplyMask8(float* p, size_t frames, const float* mask8)
 }
 
 // ---------------------------------------------------------------------------
-// 4. 27-band leg correction EQ (6 bass + 21), stereo SSE2.
-//    Twenty-seven third-octave peaking bands (RBJ, Q = 4.318 = 1/3 octave)
+// 4. 23-band leg correction EQ (2 bass + 21), stereo SSE2.
+//    Twenty-three third-octave peaking bands (RBJ, Q = 4.318 = 1/3 octave)
 //    shape the leg's stereo output (L/R in the low two lanes of each vector).
 //    The scalar twin runs the same recurrence per channel; both are
 //    bit-identical. The upper two lanes stay zero (they give 16-byte aligned

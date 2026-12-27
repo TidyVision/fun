@@ -105,11 +105,11 @@ int main()
         report("bitZero8 (zeros)", s, v, n * sizeof(float));
     }
 
-    // 4. leg correction EQ: 27 bands (6 bass + 21), stereo leg output
+    // 4. leg correction EQ: 23 bands (2 bass + 21), stereo leg output
     {
         const size_t frames = 480, n = frames * 2;
         const float gains[TS_EQ_BANDS] = {
-            -2.5f, 3.0f, -1.0f, 2.0f, -3.5f, 1.5f,
+            -2.5f, 3.0f,
             3.5f, -2.0f, 1.0f, -4.5f, 2.5f, -1.25f, 5.0f,
             -3.0f, 1.5f, -0.5f, 2.0f, -1.5f, 4.0f, -2.5f,
             0.75f, -1.0f, 3.0f, -0.25f, 1.25f, -2.0f, 2.5f
@@ -124,7 +124,7 @@ int main()
         if (memcmp(a.data(), b.data(), n * sizeof(float)) != 0) { printf("FAIL legEQ bit-exact\n"); ++g_fail; }
         const double s = bestNs([&] { tsMicCalProcess2Scalar(a.data(), frames, sa); }, 4000);
         const double v = bestNs([&] { tsMicCalProcess2SSE2(b.data(), frames, sb); }, 4000);
-        report("leg EQ stereo 27 bands", s, v, n * sizeof(float));
+        report("leg EQ stereo 23 bands", s, v, n * sizeof(float));
     }
 
     printf("\n%s\n", g_fail ? "RESULT: FAIL" : "RESULT: PASS (all kernels bit-exact)");

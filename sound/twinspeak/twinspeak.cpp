@@ -184,10 +184,11 @@ struct Config {
     bool        dropCorrect    = true;
     // v9.21.0 LEG CALIBRATION (RSC-21): per-leg inverse-EQ gains in dB. The
     // microphone only measures the speaker; the correction shapes the leg's
-    // output. The leg EQ has 27 one-third-octave bands: 6 bass bands
-    // (50..160 Hz, from the bass test tones) plus 21 bands from 200 Hz to
-    // 20 kHz. 75% of the curve is saved and applied, and the EQ cuts its own
-    // headroom so boosted bands cannot clip.
+    // output. The leg EQ has 23 one-third-octave bands: 2 low bands
+    // (125, 160 Hz, from the bass test tones) plus 21 bands from 200 Hz to
+    // 20 kHz. Nothing below 120 Hz is measured or equalized (left to the
+    // subwoofer). 75% of the curve is saved and applied, and the EQ cuts its
+    // own headroom so boosted bands cannot clip.
     bool        legCalOn        = true;
     float       legCalDb[3][TS_EQ_BANDS] = {};
     float       calAvgDb[TS_MIC_BANDS] = {}; // front-stage average target (dB)
@@ -195,7 +196,7 @@ struct Config {
     int         legCalVer       = 0; // calibration algorithm version
     std::string legCalMic;
 };
-static constexpr int kLegCalVer = 5; // 5 = 500 ms sweep, gentle bass limits
+static constexpr int kLegCalVer = 6; // 6 = 23 bands, nothing below 120 Hz
 static Config g_cfg;
 static std::vector<float> g_chimeBuf;
 static std::atomic<int>      g_chimeSel{-1};
@@ -4071,19 +4072,20 @@ static void printLegDevice(int idx) {
 // front legs (mains + center; surrounds and rears are excluded) and is
 // recorded by the microphone: each one-third-octave band's power per Hz is
 // the averaged front-stage response, the first-hand / average target curve.
-// Then six bass test tones (50..160 Hz) give the six lowest EQ bands. A
+// Then two bass test tones (125 and 160 Hz) give the two lowest EQ bands;
+// nothing below 120 Hz is measured or equalized (left to the subwoofer). A
 // 1 kHz beep marks the start of a single 500 ms log sweep from 100 Hz to
 // 20 kHz; filtering the recorded sweep against an ideal sweep through the
-// same band filters gives the response of the 21 main bands (200 Hz..
+// same narrow band filters gives the response of the 21 main bands (200 Hz..
 // 20 kHz). The main bands aim at the front average target (or at their own
-// median when no other front leg exists). Bass bands are touched as little
-// as possible: half of the main strength, clamped to -6..+3 dB. Only 75% of the resulting inverse curve is saved and applied,
-// which calms wild band-to-band swings, and boosts stop at +3 dB (cuts may
-// still reach -9 dB): a weak extreme is usually the speaker or microphone
-// limit, not something to push hard. The EQ cuts its own headroom
-// (preGain = 1 / max magnitude) so boosted weak bands can never clip; the
-// speaker gets quieter instead. The average target is saved in the ini as
-// avg_cal_1..21.
+// median when no other front leg exists). The two low bands are touched as
+// little as possible: half of the main strength, clamped to -6..+3 dB. Only
+// 75% of the resulting inverse curve is saved and applied, which calms wild
+// band-to-band swings, and boosts stop at +3 dB (cuts may still reach
+// -9 dB): a weak extreme is usually the speaker or microphone limit, not
+// something to push hard. The EQ cuts its own headroom (preGain = 1 / max
+// magnitude) so boosted weak bands can never clip; the speaker gets quieter
+// instead. The average target is saved in the ini as avg_cal_1..21.
 // A short 1 kHz beep before the sweep marks the start time: aligning on the
 // sweep itself failed when a weak low band was skipped by the old onset
 // threshold.
@@ -4096,8 +4098,8 @@ static constexpr double kMicCalSyncGapSec  = 0.08;
 static constexpr double kMicCalSweepF0Hz   = 100.0;
 static constexpr double kMicCalSweepF1Hz   = 20000.0;
 static constexpr double kMicCalSweepToneSec = 0.50; // 500 ms log sweep, 100 Hz..20 kHz
-// Bass test: one-third-octave tones below the EQ range, played first on the
-// selected leg (before the 1 kHz beep).
+// Bass test: 125 and 160 Hz tones below the 200 Hz sweep range, played first
+// on the selected leg (before the 1 kHz beep).
 static constexpr int    kMicCalBassCount   = TS_BASS_BANDS;
 static constexpr double kMicCalBassToneSec = 0.18;
 static constexpr double kMicCalBassGapSec  = 0.06;
@@ -4440,7 +4442,7 @@ static bool micCalAnalyze(const float* x, size_t n, MicCalResult* R, int leg, in
            ? markerStart : (size_t)(0.15 * (double)kSampleRate);
         nm = nB - nA;
     }
-    // Bass test: absolute levels of the six bass tones before the beep.
+    // Bass test: levels of the low tones before the beep, relative to 200 Hz.
     double bassLv[kMicCalBassCount];
     bool   bassGood[kMicCalBassCount];
     const size_t bassToneLen = (size_t)(kMicCalBassToneSec * (double)kSampleRate + 0.5);
@@ -5828,6 +5830,19 @@ static const char* kIniKeys[] = {
     "gui_window_x",
     "gui_window_y",
 };
+// Old calibration band keys (for example leg1_cal_24..27 from the 27-band
+// layout) are dropped on save, so the ini keeps only the current bands.
+static bool calKeyStale(const std::string& k) {
+    size_t d = 0;
+    if (k.size() > 9 && k.compare(0, 3, "leg") == 0 && k[3] >= '1' && k[3] <= '3'
+        && k.compare(4, 5, "_cal_") == 0) d = 9;
+    else if (k.size() > 8 && k.compare(0, 8, "avg_cal_") == 0) d = 8;
+    else return false;
+    if (d >= k.size()) return false;
+    for (size_t i = d; i < k.size(); ++i)
+        if (k[i] < '0' || k[i] > '9') return false;
+    return true;
+}
 static bool guiSaveIni() {
     std::vector<std::string> lines;
     if (FILE* f = fopen(g_guiIniPath.c_str(), "r")) {
@@ -5871,6 +5886,7 @@ static bool guiSaveIni() {
             out += head.substr(0, eq + 1) + " " + cfgValueText(key) + "\r\n";
             continue;
         }
+        if (eq != std::string::npos && calKeyStale(key)) continue;
         out += s;
     }
     bool appended = false;
@@ -6199,8 +6215,8 @@ static void guiBuildPages(HWND w) {
     mkLabel(w, IDC_MIC_STATUS, COLA_X, 400, 820,
             "no calibration yet -- stop the engine, pick a leg, then press CALIBRATE", g_fSml, 32);
     note(w, COLA_X, 434,
-         "Plays 500 ms of white noise on front legs (mains + center), 6 bass\n"
-         "test tones (50..160 Hz), then a 500 ms sweep (100 Hz..20 kHz).\n"
+         "Plays 500 ms of white noise on front legs (mains + center), 2 bass\n"
+         "test tones (125, 160 Hz), then a 500 ms sweep (100 Hz..20 kHz).\n"
          "Noise sets the average target; 75% is applied, boosts stop at +3 dB.\n"
          "Bass follows 200 Hz gently (-6..+3 dB). Headroom prevents clipping.", 4);
 }
@@ -7395,7 +7411,8 @@ static LRESULT CALLBACK guiWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                         "This plays 500 ms of white noise from the front speakers, then\n"
                         "a bass test and a 500 ms sweep through the selected leg's speaker.\n\n"
                         "Some speakers' frequencies will be LOUD.\n\n"
-                        "Please don't play this in a quiet room.\n\n"
+                        "Make sure your microphone is away from the computer fan in order for\n"
+                        "calibration to be accurate.\n\n"
                         "Continue?",
                         "Calibrate leg", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK)
                     return 0;
@@ -7523,10 +7540,14 @@ static LRESULT CALLBACK guiWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                          r.msg[0] ? r.msg : "no usable signal");
             b2[0] = '\0';
             if (r.valid && r.bassValid) {
-                snprintf(b2, sizeof(b2),
-                         "bass test vs 200 Hz: 50 %+.1f  63 %+.1f  80 %+.1f  100 %+.1f  125 %+.1f  160 %+.1f dB (bass EQ applied)",
-                         (double)r.bassDb[0], (double)r.bassDb[1], (double)r.bassDb[2],
-                         (double)r.bassDb[3], (double)r.bassDb[4], (double)r.bassDb[5]);
+                size_t p = (size_t)snprintf(b2, sizeof(b2), "bass test vs 200 Hz:");
+                for (int bb = 0; bb < TS_BASS_BANDS && p < sizeof(b2); ++bb) {
+                    const int w = snprintf(b2 + p, sizeof(b2) - p, " %.0f %+.1f",
+                                           TS_BASS_HZ[bb], (double)r.bassDb[bb]);
+                    if (w > 0) p += (size_t)w;
+                }
+                if (p < sizeof(b2))
+                    snprintf(b2 + p, sizeof(b2) - p, " dB (bass EQ applied)");
             }
             if (b2[0]) snprintf(b, sizeof(b), "%s\n%s", b1, b2);
             else       snprintf(b, sizeof(b), "%s", b1);
