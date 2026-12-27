@@ -184,17 +184,18 @@ struct Config {
     bool        dropCorrect    = true;
     // v9.21.0 LEG CALIBRATION (RSC-21): per-leg inverse-EQ gains in dB. The
     // microphone only measures the speaker; the correction shapes the leg's
-    // output. Bands are one-third octaves from 200 Hz to 20 kHz; bass below
-    // 200 Hz is left alone. 75% of the curve is saved and applied, and the EQ
-    // cuts its own headroom so boosted bands cannot clip.
+    // output. The leg EQ has 27 one-third-octave bands: 6 bass bands
+    // (50..160 Hz, from the bass test tones) plus 21 bands from 200 Hz to
+    // 20 kHz. 75% of the curve is saved and applied, and the EQ cuts its own
+    // headroom so boosted bands cannot clip.
     bool        legCalOn        = true;
-    float       legCalDb[3][TS_MIC_BANDS] = {};
+    float       legCalDb[3][TS_EQ_BANDS] = {};
     float       calAvgDb[TS_MIC_BANDS] = {}; // front-stage average target (dB)
     int         legCalBands     = 0; // band layout the saved gains belong to
     int         legCalVer       = 0; // calibration algorithm version
     std::string legCalMic;
 };
-static constexpr int kLegCalVer = 3; // 3 = corrected noise bandwidth, +3 dB boost cap
+static constexpr int kLegCalVer = 4; // 4 = 27-band EQ with bass correction
 static Config g_cfg;
 static std::vector<float> g_chimeBuf;
 static std::atomic<int>      g_chimeSel{-1};
@@ -3461,7 +3462,7 @@ static bool parseLegCalKey(const std::string& key, int* leg, int* band)
         if (key[i] < '0' || key[i] > '9') return false;
     if (key[9] == '0') return false;
     const int n = atoi(key.c_str() + 9);
-    if (n < 1 || n > TS_MIC_BANDS) return false;
+    if (n < 1 || n > TS_EQ_BANDS) return false;
     *leg = key[3] - '1';
     *band = n - 1;
     return true;
@@ -3499,16 +3500,16 @@ static void cfgSanitize() {
     if (g_cfg.delay2Ms > 1000.0f) g_cfg.delay2Ms = 1000.0f;
     if (g_cfg.offset3Ms < 0.0f)   g_cfg.offset3Ms = 0.0f;
     if (g_cfg.offset3Ms > 1000.0f) g_cfg.offset3Ms = 1000.0f;
-    if (g_cfg.legCalBands != TS_MIC_BANDS || g_cfg.legCalVer != kLegCalVer) {
+    if (g_cfg.legCalBands != TS_EQ_BANDS || g_cfg.legCalVer != kLegCalVer) {
         // Saved gains from an older band layout or calibration algorithm do
         // not match these bands; start clean.
         memset(g_cfg.legCalDb, 0, sizeof(g_cfg.legCalDb));
         memset(g_cfg.calAvgDb, 0, sizeof(g_cfg.calAvgDb));
-        g_cfg.legCalBands = TS_MIC_BANDS;
+        g_cfg.legCalBands = TS_EQ_BANDS;
         g_cfg.legCalVer = kLegCalVer;
     }
     for (int l = 0; l < 3; ++l)
-        for (int i = 0; i < TS_MIC_BANDS; ++i) {
+        for (int i = 0; i < TS_EQ_BANDS; ++i) {
             if (g_cfg.legCalDb[l][i] < -18.0f) g_cfg.legCalDb[l][i] = -18.0f;
             if (g_cfg.legCalDb[l][i] >  18.0f) g_cfg.legCalDb[l][i] =  18.0f;
         }
@@ -4070,11 +4071,12 @@ static void printLegDevice(int idx) {
 // front legs (mains + center; surrounds and rears are excluded) and is
 // recorded by the microphone: each one-third-octave band's power per Hz is
 // the averaged front-stage response, the first-hand / average target curve.
-// Then six bass test tones (50..160 Hz; measured and reported, never EQ'd),
-// a 1 kHz beep, and twenty-one third-octave tones (200 Hz..20 kHz) play
-// through the selected leg and are recorded. Bass below 200 Hz is left
-// alone. Each band's level is referenced to the front average target (or to
-// the tones' own median when no other front leg exists). Only 75% of the resulting inverse curve is saved and applied,
+// Then six bass test tones (50..160 Hz) give the six lowest EQ bands, a
+// 1 kHz beep marks the start, and twenty-one third-octave tones (200 Hz..
+// 20 kHz) give the other twenty-one bands. All 27 bands play through the
+// selected leg and are recorded. The 21 main bands aim at the front average
+// target (or at their own median when no other front leg exists); the bass
+// bands aim at the corrected 200 Hz band. Only 75% of the resulting inverse curve is saved and applied,
 // which calms wild band-to-band swings, and boosts stop at +3 dB (cuts may
 // still reach -9 dB): a weak extreme is usually the speaker or microphone
 // limit, not something to push hard. The EQ cuts its own headroom
@@ -4117,10 +4119,13 @@ struct MicCalResult {
     float snrDb[TS_MIC_BANDS]  = {};
     float avgDb[TS_MIC_BANDS]  = {};
     float bassDb[kMicCalBassCount] = {};
+    float bassCorrDb[kMicCalBassCount] = {};
     bool  ok[TS_MIC_BANDS]     = {};
     bool  bassOk[kMicCalBassCount] = {};
+    bool  bassCorrOk[kMicCalBassCount] = {};
     bool  avgValid  = false;
     bool  bassValid = false;
+    bool  bassCorrValid = false;
     bool  valid     = false;
     char  msg[160]  = {};
 };
@@ -4596,6 +4601,27 @@ static bool micCalAnalyze(const float* x, size_t n, MicCalResult* R, int leg, in
         c *= kMicCalApply; // 75% of the measured curve, seen and heard
         R->corrDb[i] = (float)c;
         R->ok[i]     = good[i];
+    }
+    // Bass EQ: aim each bass band at the corrected 200 Hz band. 75% of the
+    // measured bass error is corrected, with the same +3 dB boost cap and
+    // -9 dB cut limit as the main bands.
+    {
+        const double baseGain = (double)R->corrDb[0];
+        int bv = 0;
+        for (int b = 0; b < kMicCalBassCount; ++b) {
+            if (bassGood[b]) {
+                double g = baseGain - kMicCalApply * (double)R->bassDb[b];
+                if (g < -9.0) g = -9.0;
+                if (g >  3.0) g =  3.0;
+                R->bassCorrDb[b] = (float)g;
+                R->bassCorrOk[b] = true;
+                ++bv;
+            } else {
+                R->bassCorrDb[b] = 0.0f;
+                R->bassCorrOk[b] = false;
+            }
+        }
+        R->bassCorrValid = bv > 0;
     }
     R->valid = true;
     if (clipCount)
@@ -5487,7 +5513,7 @@ static void guiMicMeterPaint(HWND h)
     FillRect(mem, &rc, g_brPanel);
     Gdiplus::Graphics g(mem);
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    const int n = TS_MIC_BANDS;
+    const int n = TS_EQ_BANDS;
     const int padL = S(12), padR = S(12), padT = S(18), padB = S(24);
     const int plotW = w0 - padL - padR;
     const int plotH = h0 - padT - padB;
@@ -5514,10 +5540,10 @@ static void guiMicMeterPaint(HWND h)
                 g.FillRectangle(&br, x0, y0, barW, len);
             }
             char lb[16];
-            if (TS_MIC_BAND_HZ[i] >= 1000.0)
-                snprintf(lb, sizeof(lb), "%gk", TS_MIC_BAND_HZ[i] / 1000.0);
+            if (TS_EQ_HZ[i] >= 1000.0)
+                snprintf(lb, sizeof(lb), "%gk", TS_EQ_HZ[i] / 1000.0);
             else
-                snprintf(lb, sizeof(lb), "%g", TS_MIC_BAND_HZ[i]);
+                snprintf(lb, sizeof(lb), "%g", TS_EQ_HZ[i]);
             const RECT lr = { cx - slot / 2, h0 - padB + S(4), cx + slot / 2, h0 - S(2) };
             guiAAString(g, mem, lr, lb, guic::cDim, g_fSml, 0);
             char gb[24];
@@ -5727,7 +5753,7 @@ static std::string cfgValueText(const std::string& key) {
     else if (key == "chime_gain")        { snprintf(b, 64, "%g", g_cfg.chimeGain); return b; }
     else if (key == "leg_cal_on")        return boolText(g_cfg.legCalOn);
     else if (key == "leg_cal_mic")       return g_cfg.legCalMic;
-    else if (key == "leg_cal_bands")     { snprintf(b, 64, "%d", TS_MIC_BANDS); return b; }
+    else if (key == "leg_cal_bands")     { snprintf(b, 64, "%d", TS_EQ_BANDS); return b; }
     else if (key == "leg_cal_ver")       { snprintf(b, 64, "%d", kLegCalVer); return b; }
     else if (key == "center_eq_freq")    { snprintf(b, 64, "%g", g_cfg.centerEqFreq); return b; }
     else if (key == "center_eq_gain")    { snprintf(b, 64, "%g", g_cfg.centerEqGain); return b; }
@@ -5801,7 +5827,7 @@ static bool guiSaveIni() {
     for (size_t k = 0; k < sizeof(kIniKeys) / sizeof(kIniKeys[0]); ++k)
         keys.push_back(kIniKeys[k]);
     for (int l = 1; l <= 3; ++l)
-        for (int b = 1; b <= TS_MIC_BANDS; ++b) {
+        for (int b = 1; b <= TS_EQ_BANDS; ++b) {
             char kb[24];
             snprintf(kb, sizeof(kb), "leg%d_cal_%d", l, b);
             keys.push_back(kb);
@@ -6163,7 +6189,7 @@ static void guiBuildPages(HWND w) {
          "Plays 500 ms of white noise on front legs (mains + center), then a\n"
          "bass test (50..160 Hz) and 21 tones (200 Hz..20 kHz) on the leg.\n"
          "Noise sets the average target; 75% is applied, boosts stop at +3 dB.\n"
-         "Bass is tested, not EQ'd. Auto headroom keeps boosts from clipping.", 4);
+         "Bass tones EQ 50..160 Hz too. Auto headroom keeps boosts from clipping.", 4);
 }
 static void guiShowPage(HWND w, int p);
 static Gdiplus::GraphicsPath* guiRoundPathRaw(const Gdiplus::RectF& r, float rad) {
@@ -7460,10 +7486,14 @@ static LRESULT CALLBACK guiWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             const MicCalResult r = g_micCalResult;
             const int runLeg = (g_micCalRunLeg >= 0 && g_micCalRunLeg < 3) ? g_micCalRunLeg : 0;
             if (r.valid) {
-                for (int i = 0; i < TS_MIC_BANDS; ++i) g_cfg.legCalDb[runLeg][i] = r.corrDb[i];
+                for (int b = 0; b < TS_BASS_BANDS; ++b)
+                    g_cfg.legCalDb[runLeg][b] = (b < kMicCalBassCount && r.bassCorrOk[b])
+                                               ? r.bassCorrDb[b] : 0.0f;
+                for (int i = 0; i < TS_MIC_BANDS; ++i)
+                    g_cfg.legCalDb[runLeg][TS_BASS_BANDS + i] = r.corrDb[i];
                 if (r.avgValid)
                     for (int i = 0; i < TS_MIC_BANDS; ++i) g_cfg.calAvgDb[i] = r.avgDb[i];
-                g_cfg.legCalBands = TS_MIC_BANDS;
+                g_cfg.legCalBands = TS_EQ_BANDS;
                 g_cfg.legCalVer = kLegCalVer;
                 g_cfg.legCalOn = true;
                 g_tog[IDC_MIC_TOGGLE] = true;
@@ -7481,7 +7511,7 @@ static LRESULT CALLBACK guiWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             b2[0] = '\0';
             if (r.valid && r.bassValid) {
                 snprintf(b2, sizeof(b2),
-                         "bass test vs 200 Hz: 50 %+.1f  63 %+.1f  80 %+.1f  100 %+.1f  125 %+.1f  160 %+.1f dB",
+                         "bass test vs 200 Hz: 50 %+.1f  63 %+.1f  80 %+.1f  100 %+.1f  125 %+.1f  160 %+.1f dB (bass EQ applied)",
                          (double)r.bassDb[0], (double)r.bassDb[1], (double)r.bassDb[2],
                          (double)r.bassDb[3], (double)r.bassDb[4], (double)r.bassDb[5]);
             }

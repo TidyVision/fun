@@ -20,9 +20,22 @@
 #endif
 
 static constexpr int TS_MIC_BANDS = 21;
-// One-third-octave nominal centres, 200 Hz..20 kHz. Bass below 200 Hz is
-// not measured and not equalized.
+// One-third-octave nominal centres, 200 Hz..20 kHz. These 21 bands are the
+// ones measured by the tone sweep against the white-noise average target.
 static constexpr double TS_MIC_BAND_HZ[TS_MIC_BANDS] = {
+    200.0, 250.0, 315.0, 400.0, 500.0, 630.0, 800.0,
+    1000.0, 1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0,
+    5000.0, 6300.0, 8000.0, 10000.0, 12500.0, 16000.0, 20000.0
+};
+// Six bass bands below 200 Hz. They are measured by the bass test tones and
+// equalized too; the leg EQ runs all 27 bands in series (bass first).
+static constexpr int TS_BASS_BANDS = 6;
+static constexpr double TS_BASS_HZ[TS_BASS_BANDS] = {
+    50.0, 63.0, 80.0, 100.0, 125.0, 160.0
+};
+static constexpr int TS_EQ_BANDS = TS_BASS_BANDS + TS_MIC_BANDS;
+static constexpr double TS_EQ_HZ[TS_EQ_BANDS] = {
+    50.0, 63.0, 80.0, 100.0, 125.0, 160.0,
     200.0, 250.0, 315.0, 400.0, 500.0, 630.0, 800.0,
     1000.0, 1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0,
     5000.0, 6300.0, 8000.0, 10000.0, 12500.0, 16000.0, 20000.0
@@ -150,8 +163,8 @@ static inline void tsApplyMask8(float* p, size_t frames, const float* mask8)
 }
 
 // ---------------------------------------------------------------------------
-// 4. 21-band leg correction EQ (inverse-EQ of a speaker), stereo SSE2.
-//    Twenty-one third-octave peaking bands (RBJ, Q = 4.318 = 1/3 octave)
+// 4. 27-band leg correction EQ (6 bass + 21), stereo SSE2.
+//    Twenty-seven third-octave peaking bands (RBJ, Q = 4.318 = 1/3 octave)
 //    shape the leg's stereo output (L/R in the low two lanes of each vector).
 //    The scalar twin runs the same recurrence per channel; both are
 //    bit-identical. The upper two lanes stay zero (they give 16-byte aligned
@@ -161,13 +174,13 @@ static inline void tsApplyMask8(float* p, size_t frames, const float* mask8)
 //    by 1/max so boosted bands cannot clip; the speaker gets quieter instead.
 // ---------------------------------------------------------------------------
 struct TsMicCalState {
-    alignas(16) float z1[TS_MIC_BANDS][4];
-    alignas(16) float z2[TS_MIC_BANDS][4];
-    float b0[TS_MIC_BANDS], b1[TS_MIC_BANDS], b2[TS_MIC_BANDS];
-    float a1[TS_MIC_BANDS], a2[TS_MIC_BANDS];
-    float gainDb[TS_MIC_BANDS];
+    alignas(16) float z1[TS_EQ_BANDS][4];
+    alignas(16) float z2[TS_EQ_BANDS][4];
+    float b0[TS_EQ_BANDS], b1[TS_EQ_BANDS], b2[TS_EQ_BANDS];
+    float a1[TS_EQ_BANDS], a2[TS_EQ_BANDS];
+    float gainDb[TS_EQ_BANDS];
     float preGain;
-    unsigned char active[TS_MIC_BANDS];
+    unsigned char active[TS_EQ_BANDS];
     bool ready;
 };
 static inline void tsMicCalReset(TsMicCalState& st)
@@ -180,7 +193,7 @@ static inline double tsMicCalMag(const TsMicCalState& st, double w)
     const double c1 = cos(w), s1 = -sin(w);
     const double c2 = cos(2.0 * w), s2 = -sin(2.0 * w);
     double mag = 1.0;
-    for (int s = 0; s < TS_MIC_BANDS; ++s) {
+    for (int s = 0; s < TS_EQ_BANDS; ++s) {
         if (!st.active[s]) continue;
         const double nr = (double)st.b0[s] + (double)st.b1[s] * c1 + (double)st.b2[s] * c2;
         const double ni = (double)st.b1[s] * s1 + (double)st.b2[s] * s2;
@@ -194,14 +207,14 @@ static inline double tsMicCalMag(const TsMicCalState& st, double w)
 static inline void tsMicCalSetGains(TsMicCalState& st, const float* gainsDb, double rate = 48000.0)
 {
     bool anyChange = !st.ready;
-    for (int s = 0; s < TS_MIC_BANDS; ++s) {
+    for (int s = 0; s < TS_EQ_BANDS; ++s) {
         float g = gainsDb[s];
         if (g < -18.0f) g = -18.0f;
         if (g >  18.0f) g =  18.0f;
         if (!st.ready || g != st.gainDb[s]) anyChange = true;
     }
     if (anyChange) tsMicCalReset(st);
-    for (int s = 0; s < TS_MIC_BANDS; ++s) {
+    for (int s = 0; s < TS_EQ_BANDS; ++s) {
         float g = gainsDb[s];
         if (g < -18.0f) g = -18.0f;
         if (g >  18.0f) g =  18.0f;
@@ -213,7 +226,7 @@ static inline void tsMicCalSetGains(TsMicCalState& st, const float* gainsDb, dou
             continue;
         }
         const double A     = pow(10.0, (double)g / 40.0);
-        const double w0    = 6.2831853071795864769 * TS_MIC_BAND_HZ[s] / rate;
+        const double w0    = 6.2831853071795864769 * TS_EQ_HZ[s] / rate;
         const double alpha = sin(w0) / (2.0 * 4.318473091398109); // 1/3 octave
         const double c     = cos(w0);
         const double b0 = 1.0 + alpha * A, b1 = -2.0 * c, b2 = 1.0 - alpha * A;
@@ -240,7 +253,7 @@ static inline void tsMicCalSetGains(TsMicCalState& st, const float* gainsDb, dou
 }
 static inline bool tsMicCalAnyActive(const TsMicCalState& st)
 {
-    for (int s = 0; s < TS_MIC_BANDS; ++s)
+    for (int s = 0; s < TS_EQ_BANDS; ++s)
         if (st.active[s]) return true;
     return false;
 }
@@ -251,7 +264,7 @@ static inline void tsMicCalProcess2Scalar(float* io, size_t frames, TsMicCalStat
         float* f = io + i * 2;
         for (int c = 0; c < 2; ++c) {
             float x = f[c] * st.preGain;
-            for (int s = 0; s < TS_MIC_BANDS; ++s) {
+            for (int s = 0; s < TS_EQ_BANDS; ++s) {
                 if (!st.active[s]) continue;
                 const float t = st.b0[s] * x + st.z1[s][c];
                 st.z1[s][c] = st.b1[s] * x - st.a1[s] * t + st.z2[s][c];
@@ -268,7 +281,7 @@ static inline void tsMicCalProcess2SSE2(float* io, size_t frames, TsMicCalState&
     for (size_t i = 0; i < frames; ++i) {
         float* f = io + i * 2;
         __m128 x = _mm_mul_ps(_mm_set_ps(0.0f, 0.0f, f[1], f[0]), _mm_set1_ps(st.preGain));
-        for (int s = 0; s < TS_MIC_BANDS; ++s) {
+        for (int s = 0; s < TS_EQ_BANDS; ++s) {
             if (!st.active[s]) continue;
             const __m128 b0 = _mm_set1_ps(st.b0[s]);
             const __m128 b1 = _mm_set1_ps(st.b1[s]);
