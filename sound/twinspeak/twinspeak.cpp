@@ -195,7 +195,7 @@ struct Config {
     int         legCalVer       = 0; // calibration algorithm version
     std::string legCalMic;
 };
-static constexpr int kLegCalVer = 4; // 4 = 27-band EQ with bass correction
+static constexpr int kLegCalVer = 5; // 5 = 500 ms sweep, gentle bass limits
 static Config g_cfg;
 static std::vector<float> g_chimeBuf;
 static std::atomic<int>      g_chimeSel{-1};
@@ -4071,12 +4071,13 @@ static void printLegDevice(int idx) {
 // front legs (mains + center; surrounds and rears are excluded) and is
 // recorded by the microphone: each one-third-octave band's power per Hz is
 // the averaged front-stage response, the first-hand / average target curve.
-// Then six bass test tones (50..160 Hz) give the six lowest EQ bands, a
-// 1 kHz beep marks the start, and twenty-one third-octave tones (200 Hz..
-// 20 kHz) give the other twenty-one bands. All 27 bands play through the
-// selected leg and are recorded. The 21 main bands aim at the front average
-// target (or at their own median when no other front leg exists); the bass
-// bands aim at the corrected 200 Hz band. Only 75% of the resulting inverse curve is saved and applied,
+// Then six bass test tones (50..160 Hz) give the six lowest EQ bands. A
+// 1 kHz beep marks the start of a single 500 ms log sweep from 100 Hz to
+// 20 kHz; filtering the recorded sweep against an ideal sweep through the
+// same band filters gives the response of the 21 main bands (200 Hz..
+// 20 kHz). The main bands aim at the front average target (or at their own
+// median when no other front leg exists). Bass bands are touched as little
+// as possible: half of the main strength, clamped to -6..+3 dB. Only 75% of the resulting inverse curve is saved and applied,
 // which calms wild band-to-band swings, and boosts stop at +3 dB (cuts may
 // still reach -9 dB): a weak extreme is usually the speaker or microphone
 // limit, not something to push hard. The EQ cuts its own headroom
@@ -4092,13 +4093,12 @@ static constexpr double kMicCalPreRollSec  = 0.30;
 static constexpr double kMicCalSyncHz      = 1000.0;
 static constexpr double kMicCalSyncSec     = 0.12;
 static constexpr double kMicCalSyncGapSec  = 0.08;
-static constexpr double kMicCalToneSec     = 0.30;
-static constexpr double kMicCalGapSec      = 0.07;
-static constexpr double kMicCalSlotSec     = kMicCalToneSec + kMicCalGapSec;
-// Bass test: one-third-octave tones below the EQ range, played just before
-// the 1 kHz beep through the selected leg. Measured for the report only.
-static constexpr int    kMicCalBassCount   = 6;
-static constexpr double kMicCalBassHz[kMicCalBassCount] = { 50.0, 63.0, 80.0, 100.0, 125.0, 160.0 };
+static constexpr double kMicCalSweepF0Hz   = 100.0;
+static constexpr double kMicCalSweepF1Hz   = 20000.0;
+static constexpr double kMicCalSweepToneSec = 0.50; // 500 ms log sweep, 100 Hz..20 kHz
+// Bass test: one-third-octave tones below the EQ range, played first on the
+// selected leg (before the 1 kHz beep).
+static constexpr int    kMicCalBassCount   = TS_BASS_BANDS;
 static constexpr double kMicCalBassToneSec = 0.18;
 static constexpr double kMicCalBassGapSec  = 0.06;
 static constexpr double kMicCalBassSlotSec = kMicCalBassToneSec + kMicCalBassGapSec;
@@ -4107,25 +4107,24 @@ static constexpr double kMicCalBassTotalSec = (double)kMicCalBassCount * kMicCal
                                            + kMicCalBassEndGapSec;
 static constexpr double kMicCalSweepSec    = kMicCalLeadSec + kMicCalBassTotalSec
                                            + kMicCalSyncSec + kMicCalSyncGapSec
-                                           + (double)TS_MIC_BANDS * kMicCalSlotSec;
+                                           + kMicCalSweepToneSec;
 static constexpr double kMicCalNoiseLeadSec = 0.15;
 static constexpr double kMicCalNoiseSec    = 0.50; // 500 ms white noise
-static constexpr double kMicCalApply       = 0.75; // apply 75% of the curve
+static constexpr double kMicCalApply       = 0.75; // apply 75% of the main curve
 static constexpr double kMicCalBoostMaxPre = 4.0;  // pre-75% cap: boost max +3.0 dB
+static constexpr double kMicCalBassApply   = 0.50; // bass gets half of the rest
+static constexpr double kMicCalBassCutMin  = -6.0; // final bass limits: touch least
+static constexpr double kMicCalBassBoostMax = 3.0;
 static constexpr float  kMicCalAmp         = 0.25f;
-static constexpr double kMicCalRecSec      = 13.5;
+static constexpr double kMicCalRecSec      = 6.0;
 struct MicCalResult {
     float corrDb[TS_MIC_BANDS] = {};
-    float snrDb[TS_MIC_BANDS]  = {};
     float avgDb[TS_MIC_BANDS]  = {};
     float bassDb[kMicCalBassCount] = {};
     float bassCorrDb[kMicCalBassCount] = {};
-    bool  ok[TS_MIC_BANDS]     = {};
-    bool  bassOk[kMicCalBassCount] = {};
     bool  bassCorrOk[kMicCalBassCount] = {};
     bool  avgValid  = false;
     bool  bassValid = false;
-    bool  bassCorrValid = false;
     bool  valid     = false;
     char  msg[160]  = {};
 };
@@ -4138,6 +4137,17 @@ static int               g_micCalRunLeg = 0; // leg the running job calibrates
 static std::vector<float> g_micCalRec;
 static std::atomic<size_t> g_micCalRecW{0};
 static unsigned long long  g_micCalPlayIdx = 0;
+static float micCalSweepAt(double u)
+{
+    if (u < 0.0 || u >= kMicCalSweepToneSec) return 0.0f;
+    const double L = kMicCalSweepToneSec / log(kMicCalSweepF1Hz / kMicCalSweepF0Hz);
+    const double ph = kTwoPi * kMicCalSweepF0Hz * L * (exp(u / L) - 1.0);
+    double env = 1.0;
+    const double fi = 0.008, fo = kMicCalSweepToneSec - 0.008;
+    if (u < fi) env = u / fi;
+    else if (u > fo) env = (kMicCalSweepToneSec - u) / (kMicCalSweepToneSec - fo);
+    return (float)(kMicCalAmp * env * sin(ph));
+}
 static float micCalToneAt(double t)
 {
     if (t < kMicCalLeadSec) return 0.0f;
@@ -4151,7 +4161,7 @@ static float micCalToneAt(double t)
         const double fi = 0.008, fo = kMicCalBassToneSec - 0.008;
         if (in < fi) env = in / fi;
         else if (in > fo) env = (kMicCalBassToneSec - in) / (kMicCalBassToneSec - fo);
-        return (float)(kMicCalAmp * env * sin(kTwoPi * kMicCalBassHz[b] * in));
+        return (float)(kMicCalAmp * env * sin(kTwoPi * TS_BASS_HZ[b] * in));
     }
     u -= kMicCalBassTotalSec;
     if (u < kMicCalSyncSec + kMicCalSyncGapSec) {
@@ -4163,15 +4173,7 @@ static float micCalToneAt(double t)
         return (float)(kMicCalAmp * env * sin(kTwoPi * kMicCalSyncHz * u));
     }
     u -= kMicCalSyncSec + kMicCalSyncGapSec;
-    const int band = (int)(u / kMicCalSlotSec);
-    if (band < 0 || band >= TS_MIC_BANDS) return 0.0f;
-    const double in = u - (double)band * kMicCalSlotSec;
-    if (in >= kMicCalToneSec) return 0.0f;
-    double env = 1.0;
-    const double fi = 0.008, fo = kMicCalToneSec - 0.008;
-    if (in < fi) env = in / fi;
-    else if (in > fo) env = (kMicCalToneSec - in) / (kMicCalToneSec - fo);
-    return (float)(kMicCalAmp * env * sin(kTwoPi * TS_MIC_BAND_HZ[band] * in));
+    return micCalSweepAt(u);
 }
 struct MicCalNoiseState {
     unsigned long long idx;
@@ -4457,7 +4459,7 @@ static bool micCalAnalyze(const float* x, size_t n, MicCalResult* R, int leg, in
             const double a = fabs((double)x[cs + k]);
             if (a > pk) pk = a;
         }
-        const double w = kTwoPi * kMicCalBassHz[b] / (double)kSampleRate;
+        const double w = kTwoPi * TS_BASS_HZ[b] / (double)kSampleRate;
         double re = 0.0, im = 0.0;
         for (size_t k = 0; k < tw; ++k) {
             const double ph = w * (double)k;
@@ -4466,6 +4468,16 @@ static bool micCalAnalyze(const float* x, size_t n, MicCalResult* R, int leg, in
             im -= v * sin(ph);
         }
         const double p = 2.0 * (re * re + im * im) / ((double)tw * (double)tw);
+        // Reference: an ideal tone at the same amplitude and frequency, so
+        // window leakage and partial cycles cancel in the ratio.
+        double rre = 0.0, rim = 0.0;
+        for (size_t k = 0; k < tw; ++k) {
+            const double ph = w * (double)k;
+            const double v  = (double)kMicCalAmp * sin(ph);
+            rre += v * cos(ph);
+            rim -= v * sin(ph);
+        }
+        const double pr = 2.0 * (rre * rre + rim * rim) / ((double)tw * (double)tw);
         double nre = 0.0, nim = 0.0;
         for (size_t k = 0; k < nm; ++k) {
             const double ph = w * (double)k;
@@ -4476,76 +4488,86 @@ static bool micCalAnalyze(const float* x, size_t n, MicCalResult* R, int leg, in
         const double np = (nm > 0)
                         ? 2.0 * (nre * nre + nim * nim) / ((double)nm * (double)nm) : 0.0;
         const double snr = 10.0 * log10((p + 1e-20) / (np + 1e-20));
-        bassLv[b] = 10.0 * log10(p + 1e-20);
+        bassLv[b] = 10.0 * log10((p + 1e-30) / (pr + 1e-30));
         bassGood[b] = (snr >= 6.0) && (bassLv[b] > -110.0) && (pk < 0.99);
     }
-    const size_t toneLen = (size_t)(kMicCalToneSec * (double)kSampleRate + 0.5);
-    const size_t slotLen = (size_t)(kMicCalSlotSec * (double)kSampleRate + 0.5);
+    // Sweep test: filter the recorded 500 ms log sweep (100 Hz..20 kHz) and
+    // an ideal reference sweep through the same narrow bandpass filters at
+    // the 21 band centers (1/16 octave, so neighbor bands do not leak in).
+    // The energy ratio is each band's response vs a flat source, in dB.
+    const double Q = 16.0;
+    const size_t swLen = (size_t)(kMicCalSweepToneSec * (double)kSampleRate + 0.5);
+    const size_t swPre = (size_t)(0.03 * (double)kSampleRate + 0.5);
+    const size_t swPost = (size_t)(0.06 * (double)kSampleRate + 0.5);
+    if (sweepStart < swPre || sweepStart + swLen + swPost > n) {
+        snprintf(R->msg, sizeof(R->msg), "recording too short for the sweep");
+        return false;
+    }
+    const size_t swWin0 = sweepStart - swPre;
+    const size_t swWin  = swPre + swLen + swPost;
+    double swPeak = 0.0;
+    for (size_t k = 0; k < swWin; ++k) {
+        const double a = fabs((double)x[swWin0 + k]);
+        if (a > swPeak) swPeak = a;
+    }
+    if (swPeak >= 0.99) {
+        snprintf(R->msg, sizeof(R->msg), "the sweep clipped -- lower the speaker volume");
+        return false;
+    }
     double level[TS_MIC_BANDS];
     bool   good[TS_MIC_BANDS];
-    int goodCount = 0, clipCount = 0;
+    int goodCount = 0;
     for (int i = 0; i < TS_MIC_BANDS; ++i) {
         level[i] = -200.0;
         good[i]  = false;
-        const size_t cs = sweepStart + (size_t)i * slotLen;
-        const size_t ts = cs + toneLen / 7;
-        const size_t tw = toneLen * 5 / 7;
-        if (cs + toneLen > n || ts + tw > n) break;
-        double pk = 0.0;
-        for (size_t k = 0; k < toneLen; ++k) {
-            const double a = fabs((double)x[cs + k]);
-            if (a > pk) pk = a;
-        }
-        const bool bclip = (pk >= 0.99);
-        if (bclip) ++clipCount;
-        const double f = TS_MIC_BAND_HZ[i];
-        const double w = kTwoPi * f / (double)kSampleRate;
-        double re = 0.0, im = 0.0;
-        for (size_t k = 0; k < tw; ++k) {
-            const double ph = w * (double)k;
-            const double v  = (double)x[ts + k];
-            re += v * cos(ph);
-            im -= v * sin(ph);
-        }
-        const double p = 2.0 * (re * re + im * im) / ((double)tw * (double)tw);
-        double nre = 0.0, nim = 0.0;
-        for (size_t k = 0; k < nm; ++k) {
-            const double ph = w * (double)k;
-            const double v  = (double)x[nA + k];
-            nre += v * cos(ph);
-            nim -= v * sin(ph);
-        }
-        const double np = (nm > 0)
-                        ? 2.0 * (nre * nre + nim * nim) / ((double)nm * (double)nm) : 0.0;
-        const double snr = 10.0 * log10((p + 1e-20) / (np + 1e-20));
-        level[i] = 10.0 * log10(p + 1e-20);
-        R->snrDb[i] = (float)snr;
-        good[i] = (snr >= 10.0) && (level[i] > -110.0) && !bclip;
+        const double w = kTwoPi * TS_MIC_BAND_HZ[i] / (double)kSampleRate;
+        const double alpha = sin(w) / (2.0 * Q);
+        const double c  = cos(w);
+        const double a0 = 1.0 + alpha;
+        const double b0 = alpha / a0, b2 = -alpha / a0;
+        const double a1 = -2.0 * c / a0, a2 = (1.0 - alpha) / a0;
+        auto runFilter = [&](const float* p, size_t len, bool ref, double* eOut) {
+            double z1 = 0.0, z2 = 0.0, e = 0.0;
+            for (size_t k = 0; k < len; ++k) {
+                const double in = ref
+                    ? (double)micCalSweepAt(((double)k - (double)swPre) / (double)kSampleRate)
+                    : (double)p[k];
+                const double y = b0 * in + z1;
+                z1 = -a1 * y + z2;
+                z2 = b2 * in - a2 * y;
+                e += y * y;
+            }
+            *eOut = e;
+        };
+        double eMeas = 0.0, eRef = 0.0, eNoise = 0.0;
+        runFilter(x + swWin0, swWin, false, &eMeas);
+        runFilter(nullptr, swWin, true, &eRef);
+        runFilter(x + nA, nm, false, &eNoise);
+        eNoise *= (double)swWin / (double)(nm > 0 ? nm : 1);
+        level[i] = 10.0 * log10((eMeas + 1e-30) / (eRef + 1e-30));
+        const double snr = 10.0 * log10((eMeas + 1e-30) / (eNoise + 1e-30));
+        good[i] = (snr >= 6.0);
         if (good[i]) ++goodCount;
     }
     if (goodCount < 3) {
-        char cb[32] = "";
-        if (clipCount) snprintf(cb, sizeof(cb), ", %d clipped", clipCount);
         snprintf(R->msg, sizeof(R->msg),
-                 "too little signal: %d of %d bands above the noise floor%s",
-                 goodCount, TS_MIC_BANDS, cb);
+                 "too little signal: %d of %d bands above the noise floor",
+                 goodCount, TS_MIC_BANDS);
         return false;
     }
-    // Bass test report: dB relative to the leg's 200 Hz band (same level path).
+    // Bass test report: dB relative to the leg's 200 Hz band.
     {
         double rs[TS_MIC_BANDS]; int nr = 0;
         for (int i = 0; i < TS_MIC_BANDS; ++i) if (good[i]) rs[nr++] = level[i];
         std::sort(rs, rs + nr);
-        const double bassRef = good[0] ? level[0] : rs[nr / 2];
+        const double ref200 = good[0] ? level[0] : rs[nr / 2];
         int bg = 0;
         for (int b = 0; b < kMicCalBassCount; ++b) {
             if (bassGood[b]) {
-                R->bassDb[b] = (float)(bassLv[b] - bassRef);
-                R->bassOk[b] = true;
+                R->bassDb[b] = (float)(bassLv[b] - ref200);
                 ++bg;
             } else {
                 R->bassDb[b] = 0.0f;
-                R->bassOk[b] = false;
             }
         }
         R->bassValid = bg > 0;
@@ -4600,36 +4622,27 @@ static bool micCalAnalyze(const float* x, size_t n, MicCalResult* R, int leg, in
         if (c > kMicCalBoostMaxPre) c = kMicCalBoostMaxPre; // final max +3.0 dB
         c *= kMicCalApply; // 75% of the measured curve, seen and heard
         R->corrDb[i] = (float)c;
-        R->ok[i]     = good[i];
     }
-    // Bass EQ: aim each bass band at the corrected 200 Hz band. 75% of the
-    // measured bass error is corrected, with the same +3 dB boost cap and
-    // -9 dB cut limit as the main bands.
+    // Bass EQ: follow the corrected 200 Hz band, but touch the bass as little
+    // as possible: half the main strength, clamped to -6..+3 dB.
     {
         const double baseGain = (double)R->corrDb[0];
-        int bv = 0;
         for (int b = 0; b < kMicCalBassCount; ++b) {
             if (bassGood[b]) {
-                double g = baseGain - kMicCalApply * (double)R->bassDb[b];
-                if (g < -9.0) g = -9.0;
-                if (g >  3.0) g =  3.0;
+                double g = baseGain - kMicCalBassApply * (double)R->bassDb[b];
+                if (g < kMicCalBassCutMin) g = kMicCalBassCutMin;
+                if (g > kMicCalBassBoostMax) g = kMicCalBassBoostMax;
                 R->bassCorrDb[b] = (float)g;
                 R->bassCorrOk[b] = true;
-                ++bv;
             } else {
                 R->bassCorrDb[b] = 0.0f;
                 R->bassCorrOk[b] = false;
             }
         }
-        R->bassCorrValid = bv > 0;
     }
     R->valid = true;
-    if (clipCount)
-        snprintf(R->msg, sizeof(R->msg), "%d/%d bands above the noise floor, %d clipped",
-                 goodCount, TS_MIC_BANDS, clipCount);
-    else
-        snprintf(R->msg, sizeof(R->msg), "%d/%d bands above the noise floor",
-                 goodCount, TS_MIC_BANDS);
+    snprintf(R->msg, sizeof(R->msg), "%d/%d bands above the noise floor",
+             goodCount, TS_MIC_BANDS);
     {
         const size_t ml = strlen(R->msg);
         if (useTarget)
@@ -4670,8 +4683,8 @@ static bool micCalRun(const std::string& micNeedle, int leg, MicCalResult& out)
         return false;
     }
     ma_device_id playId = pPlay[playPick].id;
-    // Front legs for the 100 ms white-noise first-hand calibration:
-    // leg1 (mains) + leg2 (center). Surround/rear legs (leg3) are excluded.
+    // Front legs for the 500 ms white-noise first-hand calibration:
+    // leg1 (mains) + leg2 (center). Rear legs (leg3) are excluded.
     int noisePick[2] = { -1, -1 };
     for (int f = 0; f < 2; ++f) {
         const char* nn = legNeedle(f);
@@ -4734,7 +4747,7 @@ static bool micCalRun(const std::string& micNeedle, int leg, MicCalResult& out)
     ma_device playDev;
     ma_result pr = ma_device_init(&ctx, &pc, &playDev);
     if (pr != MA_SUCCESS) {
-        snprintf(out.msg, sizeof(out.msg), "cannot open speaker for the test tones: %s",
+        snprintf(out.msg, sizeof(out.msg), "cannot open speaker for the test signal: %s",
                  ma_result_description(pr));
         ma_device_uninit(&capDev);
         ma_context_uninit(&ctx);
@@ -5541,7 +5554,7 @@ static void guiMicMeterPaint(HWND h)
             }
             char lb[16];
             if (TS_EQ_HZ[i] >= 1000.0)
-                snprintf(lb, sizeof(lb), "%gk", TS_EQ_HZ[i] / 1000.0);
+                snprintf(lb, sizeof(lb), "%.2gk", TS_EQ_HZ[i] / 1000.0);
             else
                 snprintf(lb, sizeof(lb), "%g", TS_EQ_HZ[i]);
             const RECT lr = { cx - slot / 2, h0 - padB + S(4), cx + slot / 2, h0 - S(2) };
@@ -6186,10 +6199,10 @@ static void guiBuildPages(HWND w) {
     mkLabel(w, IDC_MIC_STATUS, COLA_X, 400, 820,
             "no calibration yet -- stop the engine, pick a leg, then press CALIBRATE", g_fSml, 32);
     note(w, COLA_X, 434,
-         "Plays 500 ms of white noise on front legs (mains + center), then a\n"
-         "bass test (50..160 Hz) and 21 tones (200 Hz..20 kHz) on the leg.\n"
+         "Plays 500 ms of white noise on front legs (mains + center), 6 bass\n"
+         "test tones (50..160 Hz), then a 500 ms sweep (100 Hz..20 kHz).\n"
          "Noise sets the average target; 75% is applied, boosts stop at +3 dB.\n"
-         "Bass tones EQ 50..160 Hz too. Auto headroom keeps boosts from clipping.", 4);
+         "Bass follows 200 Hz gently (-6..+3 dB). Headroom prevents clipping.", 4);
 }
 static void guiShowPage(HWND w, int p);
 static Gdiplus::GraphicsPath* guiRoundPathRaw(const Gdiplus::RectF& r, float rad) {
@@ -7380,7 +7393,7 @@ static LRESULT CALLBACK guiWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 if (MessageBoxA(w,
                         "This plays 500 ms of white noise from the front speakers, then\n"
-                        "a bass test and 21 test tones through the selected leg's speaker.\n\n"
+                        "a bass test and a 500 ms sweep through the selected leg's speaker.\n\n"
                         "Some speakers' frequencies will be LOUD.\n\n"
                         "Please don't play this in a quiet room.\n\n"
                         "Continue?",
@@ -7399,7 +7412,7 @@ static LRESULT CALLBACK guiWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 g_micCalResult = MicCalResult();
                 g_micCalProg.store(0);
                 g_micCalState.store(1, std::memory_order_release);
-                guiSetStatus(w, "calibrating leg -- white noise, bass test, then 21 tones");
+                guiSetStatus(w, "calibrating leg -- white noise, bass test, then 500 ms sweep");
                 if (HWND m = GetDlgItem(w, IDC_MIC_METER)) InvalidateRect(m, nullptr, FALSE);
                 HANDLE h = CreateThread(nullptr, 0, micCalThread, nullptr, 0, nullptr);
                 if (h) CloseHandle(h);
