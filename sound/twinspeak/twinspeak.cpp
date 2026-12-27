@@ -194,7 +194,7 @@ struct Config {
     int         legCalVer       = 0; // calibration algorithm version
     std::string legCalMic;
 };
-static constexpr int kLegCalVer = 2; // 2 = 75% curve, front-average target, headroom cut
+static constexpr int kLegCalVer = 3; // 3 = corrected noise bandwidth, +3 dB boost cap
 static Config g_cfg;
 static std::vector<float> g_chimeBuf;
 static std::atomic<int>      g_chimeSel{-1};
@@ -4075,7 +4075,9 @@ static void printLegDevice(int idx) {
 // equalized: it is left alone. Each band's level is referenced to the front
 // average target (or to the tones' own median when no other front leg
 // exists). Only 75% of the resulting inverse curve is saved and applied,
-// which calms wild band-to-band swings. The EQ cuts its own headroom
+// which calms wild band-to-band swings, and boosts stop at +3 dB (cuts may
+// still reach -9 dB): a weak extreme is usually the speaker or microphone
+// limit, not something to push hard. The EQ cuts its own headroom
 // (preGain = 1 / max magnitude) so boosted weak bands can never clip; the
 // speaker gets quieter instead. The average target is saved in the ini as
 // avg_cal_1..21.
@@ -4096,6 +4098,7 @@ static constexpr double kMicCalSweepSec    = kMicCalLeadSec + kMicCalSyncSec
 static constexpr double kMicCalNoiseLeadSec = 0.15;
 static constexpr double kMicCalNoiseSec    = 0.10; // 100 ms white noise
 static constexpr double kMicCalApply       = 0.75; // apply 75% of the curve
+static constexpr double kMicCalBoostMaxPre = 4.0;  // pre-75% cap: boost max +3.0 dB
 static constexpr float  kMicCalAmp         = 0.25f;
 static constexpr double kMicCalRecSec      = 11.0;
 struct MicCalResult {
@@ -4194,9 +4197,12 @@ static void micCalCapCb(ma_device*, void*, const void* pIn, ma_uint32 frames)
     g_micCalRecW.store(w, std::memory_order_release);
 }
 // v9.21.0: 100 ms white-noise first-hand calibration. Each one-third-octave
-// band is measured with a constant-Q bandpass and divided by its center
-// frequency, so flat white noise gives a flat curve. The result is
-// median-referenced and smoothed to form the front-stage average target.
+// band is measured with a constant-Q bandpass and divided by that filter's
+// own noise bandwidth (integrated numerically from 20 Hz to Nyquist), so flat
+// white noise gives a flat curve at every frequency -- the digital bandpass
+// gets narrower near Nyquist, and dividing by the center frequency alone
+// made the top bands read several dB too low, which boosted the highs.
+// The result is median-referenced and smoothed to form the front-stage target.
 static bool micCalAnalyzeNoise(const float* x, size_t n, size_t markerStart, MicCalResult* R)
 {
     const size_t hop = (size_t)(0.005 * (double)kSampleRate + 0.5);
@@ -4247,7 +4253,26 @@ static bool micCalAnalyzeNoise(const float* x, size_t n, size_t markerStart, Mic
             z2 = b2 * in - a2 * y;
             e += y * y;
         }
-        pwr[i] = (e / (double)wlen) / TS_MIC_BAND_HZ[i];
+        const double pv = e / (double)wlen; // bandpass output power
+        double nbw = 0.0;
+        const int NG = 2048;
+        const double fLoG = 20.0;
+        const double lnSpan = log((0.5 * kSampleRate) / fLoG);
+        const double dln = lnSpan / (double)(NG - 1);
+        for (int k = 0; k < NG; ++k) {
+            const double f = fLoG * exp(lnSpan * (double)k / (double)(NG - 1));
+            const double ww = kTwoPi * f / (double)kSampleRate;
+            const double c1 = cos(ww), s1 = -sin(ww);
+            const double c2 = cos(2.0 * ww), s2 = -sin(2.0 * ww);
+            const double nr = b0 + b2 * c2;
+            const double ni = b2 * s2;
+            const double dr = 1.0 + a1 * c1 + a2 * c2;
+            const double di = a1 * s1 + a2 * s2;
+            const double mag2 = (nr * nr + ni * ni) / (dr * dr + di * di);
+            const double wt = (k == 0 || k == NG - 1) ? 0.5 : 1.0;
+            nbw += wt * mag2 * f * dln;
+        }
+        pwr[i] = (nbw > 1e-12) ? pv / nbw : 1e-30;
     }
     double d[TS_MIC_BANDS], sorted[TS_MIC_BANDS];
     for (int i = 0; i < TS_MIC_BANDS; ++i) {
@@ -4480,7 +4505,7 @@ static bool micCalAnalyze(const float* x, size_t n, MicCalResult* R, int leg, in
     for (int i = 0; i < TS_MIC_BANDS; ++i) {
         double c = corr[i] - cmed;
         if (c < -12.0) c = -12.0;
-        if (c >  12.0) c =  12.0;
+        if (c > kMicCalBoostMaxPre) c = kMicCalBoostMaxPre; // final max +3.0 dB
         c *= kMicCalApply; // 75% of the measured curve, seen and heard
         R->corrDb[i] = (float)c;
         R->ok[i]     = good[i];
@@ -4492,9 +4517,14 @@ static bool micCalAnalyze(const float* x, size_t n, MicCalResult* R, int leg, in
     else
         snprintf(R->msg, sizeof(R->msg), "%d/%d bands above the noise floor",
                  goodCount, TS_MIC_BANDS);
-    if (useTarget) {
+    {
         const size_t ml = strlen(R->msg);
-        snprintf(R->msg + ml, sizeof(R->msg) - ml, ", front-average target");
+        if (useTarget)
+            snprintf(R->msg + ml, sizeof(R->msg) - ml, ", front-average target");
+        else if (noiseCount > 0 && !R->avgValid)
+            snprintf(R->msg + ml, sizeof(R->msg) - ml, ", flat reference (white noise not heard)");
+        else
+            snprintf(R->msg + ml, sizeof(R->msg) - ml, ", flat reference");
     }
     return true;
 }
@@ -6045,8 +6075,8 @@ static void guiBuildPages(HWND w) {
     note(w, COLA_X, 434,
          "Plays 100 ms of white noise from the front legs (mains + center),\n"
          "then 21 tones (200 Hz..20 kHz) through the selected leg. The noise\n"
-         "sets the average target. 75% of the curve is applied; bass below\n"
-         "200 Hz is left alone. Auto headroom keeps boosted bands from clipping.", 4);
+         "sets the average target. 75% is applied; boosts stop at +3 dB and\n"
+         "bass below 200 Hz is left alone. Auto headroom prevents clipping.", 4);
 }
 static void guiShowPage(HWND w, int p);
 static Gdiplus::GraphicsPath* guiRoundPathRaw(const Gdiplus::RectF& r, float rad) {
