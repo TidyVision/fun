@@ -19,9 +19,9 @@
 #define TS_NOVEC
 #endif
 
-static constexpr int TS_MIC_BANDS = 8;
+static constexpr int TS_MIC_BANDS = 9;
 static constexpr double TS_MIC_BAND_HZ[TS_MIC_BANDS] =
-    { 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0 };
+    { 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 13000.0 };
 
 // ---------------------------------------------------------------------------
 // 1. Volume-follow scaling (bufferSwitchFill: whole 8ch block *= g)
@@ -145,15 +145,15 @@ static inline void tsApplyMask8(float* p, size_t frames, const float* mask8)
 }
 
 // ---------------------------------------------------------------------------
-// 4. 8-band leg correction EQ (inverse-EQ of a speaker), SSE2.
-//    Eight octave peaking bands (RBJ, Q = 1.414). Process8 runs eight
-//    channels in parallel; Process2 runs a stereo leg output (L/R in the
-//    low two lanes of each vector). The scalar twins run the same recurrence
-//    per channel; both are bit-identical.
+// 4. 9-band leg correction EQ (inverse-EQ of a speaker), stereo SSE2.
+//    Nine octave peaking bands (RBJ, Q = 1.414) shape the leg's stereo output
+//    (L/R in the low two lanes of each vector). The scalar twin runs the same
+//    recurrence per channel; both are bit-identical. The upper two lanes stay
+//    zero (they give 16-byte aligned loads without a shuffle).
 // ---------------------------------------------------------------------------
 struct TsMicCalState {
-    alignas(16) float z1[TS_MIC_BANDS][8];
-    alignas(16) float z2[TS_MIC_BANDS][8];
+    alignas(16) float z1[TS_MIC_BANDS][4];
+    alignas(16) float z2[TS_MIC_BANDS][4];
     float b0[TS_MIC_BANDS], b1[TS_MIC_BANDS], b2[TS_MIC_BANDS];
     float a1[TS_MIC_BANDS], a2[TS_MIC_BANDS];
     float gainDb[TS_MIC_BANDS];
@@ -206,69 +206,6 @@ static inline bool tsMicCalAnyActive(const TsMicCalState& st)
     for (int s = 0; s < TS_MIC_BANDS; ++s)
         if (st.active[s]) return true;
     return false;
-}
-static inline void tsMicCalProcessScalar(float* io, size_t frames, TsMicCalState& st)
-{
-    TS_NOVEC
-    for (size_t i = 0; i < frames; ++i) {
-        float* f = io + i * 8;
-        for (int c = 0; c < 8; ++c) {
-            float x = f[c];
-            for (int s = 0; s < TS_MIC_BANDS; ++s) {
-                if (!st.active[s]) continue;
-                const float t = st.b0[s] * x + st.z1[s][c];
-                st.z1[s][c] = st.b1[s] * x - st.a1[s] * t + st.z2[s][c];
-                st.z2[s][c] = st.b2[s] * x - st.a2[s] * t;
-                x = t;
-            }
-            f[c] = x;
-        }
-    }
-}
-static inline void tsMicCalProcessSSE2(float* io, size_t frames, TsMicCalState& st)
-{
-#if TS_HAVE_SSE2
-    for (size_t i = 0; i < frames; ++i) {
-        float* f = io + i * 8;
-        __m128 x0 = _mm_loadu_ps(f + 0);
-        __m128 x1 = _mm_loadu_ps(f + 4);
-        for (int s = 0; s < TS_MIC_BANDS; ++s) {
-            if (!st.active[s]) continue;
-            const __m128 b0 = _mm_set1_ps(st.b0[s]);
-            const __m128 b1 = _mm_set1_ps(st.b1[s]);
-            const __m128 b2 = _mm_set1_ps(st.b2[s]);
-            const __m128 a1 = _mm_set1_ps(st.a1[s]);
-            const __m128 a2 = _mm_set1_ps(st.a2[s]);
-            __m128 z10 = _mm_load_ps(st.z1[s] + 0);
-            __m128 z11 = _mm_load_ps(st.z1[s] + 4);
-            __m128 z20 = _mm_load_ps(st.z2[s] + 0);
-            __m128 z21 = _mm_load_ps(st.z2[s] + 4);
-            const __m128 t0 = _mm_add_ps(_mm_mul_ps(b0, x0), z10);
-            const __m128 t1 = _mm_add_ps(_mm_mul_ps(b0, x1), z11);
-            z10 = _mm_add_ps(_mm_sub_ps(_mm_mul_ps(b1, x0), _mm_mul_ps(a1, t0)), z20);
-            z11 = _mm_add_ps(_mm_sub_ps(_mm_mul_ps(b1, x1), _mm_mul_ps(a1, t1)), z21);
-            z20 = _mm_sub_ps(_mm_mul_ps(b2, x0), _mm_mul_ps(a2, t0));
-            z21 = _mm_sub_ps(_mm_mul_ps(b2, x1), _mm_mul_ps(a2, t1));
-            _mm_store_ps(st.z1[s] + 0, z10);
-            _mm_store_ps(st.z1[s] + 4, z11);
-            _mm_store_ps(st.z2[s] + 0, z20);
-            _mm_store_ps(st.z2[s] + 4, z21);
-            x0 = t0; x1 = t1;
-        }
-        _mm_storeu_ps(f + 0, x0);
-        _mm_storeu_ps(f + 4, x1);
-    }
-#else
-    tsMicCalProcessScalar(io, frames, st);
-#endif
-}
-static inline void tsMicCalProcess8(float* io, size_t frames, TsMicCalState& st)
-{
-#if TS_HAVE_SSE2
-    tsMicCalProcessSSE2(io, frames, st);
-#else
-    tsMicCalProcessScalar(io, frames, st);
-#endif
 }
 static inline void tsMicCalProcess2Scalar(float* io, size_t frames, TsMicCalState& st)
 {

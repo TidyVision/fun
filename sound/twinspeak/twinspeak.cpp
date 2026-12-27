@@ -57,7 +57,7 @@
 #include <objbase.h>
 #include <avrt.h>
 #define TWS_VERSION "9.21.0"
-#include "ts_sse2.h"
+#include "test-clutter/ts_sse2.h"
 #include <propsys.h>
 #include <propidl.h>
 #include <mmdeviceapi.h>
@@ -182,11 +182,11 @@ struct Config {
     bool        yieldDefault    = true;
     bool        powerGuard     = true;
     bool        dropCorrect    = true;
-    // v9.21.0 LEG CALIBRATION (RSC-8): per-leg inverse-EQ gains in dB. The
+    // v9.21.0 LEG CALIBRATION (RSC-9): per-leg inverse-EQ gains in dB. The
     // microphone only measures the speaker; the correction shapes the leg's
     // output. Positive gains boost weak bands and cost headroom.
     bool        legCalOn        = true;
-    float       legCalDb[3][8]  = {};
+    float       legCalDb[3][TS_MIC_BANDS] = {};
     std::string legCalMic;
 };
 static Config g_cfg;
@@ -1077,11 +1077,13 @@ static DWORD WINAPI powerThread(LPVOID) {
     while (GetMessageW(&m, nullptr, 0, 0) > 0) { TranslateMessage(&m); DispatchMessageW(&m); }
     return 0;
 }
-// v9.21.0: one 8-band inverse-EQ state per output leg (leg1/leg2/leg3).
+// v9.21.0: one 9-band inverse-EQ state per output leg (leg1/leg2/leg3).
 static TsMicCalState g_legCalEq[3];
 static void legCalEqInit() {
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 3; ++i) {
         tsMicCalSetGains(g_legCalEq[i], g_cfg.legCalDb[i], (double)kSampleRate);
+        tsMicCalReset(g_legCalEq[i]);
+    }
 }
 static void capCallback(ma_device*, void*, const void* pInput, ma_uint32 frameCount) {
     boostDeviceThreadCore(0);
@@ -1596,7 +1598,7 @@ static void bufferSwitchFill(int idx, float* out, size_t frameCount) {
             if (idx < 3) tsMicCalReset(g_legCalEq[idx]);
         } else {
             mixBlock(idx, mixSrc, dst, produced);
-            // v9.21.0 leg inverse-EQ (RSC-8) on the mixed leg output, before
+            // v9.21.0 leg inverse-EQ (RSC-9) on the mixed leg output, before
             // the keep-alive/chime stage. Off or zero gains = no processing.
             if (idx < 3 && g_cfg.legCalOn && tsMicCalAnyActive(g_legCalEq[idx]))
                 tsMicCalProcess2(dst, produced, g_legCalEq[idx]);
@@ -3451,7 +3453,7 @@ static void cfgSanitize() {
     if (g_cfg.offset3Ms < 0.0f)   g_cfg.offset3Ms = 0.0f;
     if (g_cfg.offset3Ms > 1000.0f) g_cfg.offset3Ms = 1000.0f;
     for (int l = 0; l < 3; ++l)
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < TS_MIC_BANDS; ++i) {
             if (g_cfg.legCalDb[l][i] < -18.0f) g_cfg.legCalDb[l][i] = -18.0f;
             if (g_cfg.legCalDb[l][i] >  18.0f) g_cfg.legCalDb[l][i] =  18.0f;
         }
@@ -3542,10 +3544,10 @@ static bool loadIni(const char* path) {
         else if (key == "chime_gain")     g_cfg.chimeGain     = (float)atof(val.c_str());
         else if (key == "leg_cal_on")     g_cfg.legCalOn  = !isOff(val);
         else if (key == "leg_cal_mic")    g_cfg.legCalMic = val;
-        else if (key.size() == 11 && key.compare(0, 3, "leg") == 0 &&
+        else if (key.size() == 10 && key.compare(0, 3, "leg") == 0 &&
                  (key[3] == '1' || key[3] == '2' || key[3] == '3') &&
                  key.compare(4, 5, "_cal_") == 0 &&
-                 key[9] >= '1' && key[9] <= '8') {
+                 key[9] >= '1' && key[9] <= '9') {
             g_cfg.legCalDb[key[3] - '1'][key[9] - '1'] = (float)atof(val.c_str());
         }
         else if (key == "gui_theme") {
@@ -4004,27 +4006,36 @@ static void printLegDevice(int idx) {
     }
 }
 // ===========================================================================
-// v9.21.0 LEG CALIBRATION -- RSC-8 (Reciprocal Sweep Calibration, 8 bands)
+// v9.21.0 LEG CALIBRATION -- RSC-9 (Reciprocal Sweep Calibration, 9 bands)
 //
 // Calibrates ANY output leg's speaker with ANY microphone (no calibration
-// microphone needed): eight octave tones (63..8000 Hz) are played through
-// that leg's device and recorded by the microphone. Each band's level is
-// referenced to the MEDIAN of the eight, so the microphone's own sensitivity
+// microphone needed): nine tones (63 Hz..13 kHz) are played through that
+// leg's device and recorded by the microphone. Each band's level is
+// referenced to the MEDIAN of the nine, so the microphone's own sensitivity
 // and gain cancel out; what remains is the speaker's relative response. The
-// inverse of that curve becomes the leg's 8-band correction EQ, applied to
+// inverse of that curve becomes the leg's 9-band correction EQ, applied to
 // the leg's mixed output (tsMicCalProcess2, SSE2). Boosting a weak band is
 // paid for with headroom, so the speaker's usable amplitude may drop.
+// A short 1 kHz beep before the sweep marks the start time: aligning on the
+// sweep itself failed when the first band (63 Hz) was much quieter than the
+// loudest band, because the old onset threshold skipped the weak bands.
 // ===========================================================================
-static constexpr double kMicCalLeadSec = 0.20;
-static constexpr double kMicCalToneSec = 0.30;
-static constexpr double kMicCalGapSec  = 0.07;
-static constexpr double kMicCalSlotSec = kMicCalToneSec + kMicCalGapSec;
-static constexpr float  kMicCalAmp     = 0.25f;
-static constexpr int    kMicCalRecSec  = 6;
+static constexpr double kMicCalLeadSec    = 0.20;
+static constexpr double kMicCalSyncHz     = 1000.0;
+static constexpr double kMicCalSyncSec    = 0.12;
+static constexpr double kMicCalSyncGapSec = 0.08;
+static constexpr double kMicCalToneSec    = 0.30;
+static constexpr double kMicCalGapSec     = 0.07;
+static constexpr double kMicCalSlotSec    = kMicCalToneSec + kMicCalGapSec;
+static constexpr double kMicCalSweepSec   = kMicCalLeadSec + kMicCalSyncSec
+                                          + kMicCalSyncGapSec
+                                          + (double)TS_MIC_BANDS * kMicCalSlotSec;
+static constexpr float  kMicCalAmp        = 0.25f;
+static constexpr double kMicCalRecSec     = 6.0;
 struct MicCalResult {
-    float corrDb[8] = {};
-    float snrDb[8]  = {};
-    bool  ok[8]     = {};
+    float corrDb[TS_MIC_BANDS] = {};
+    float snrDb[TS_MIC_BANDS]  = {};
+    bool  ok[TS_MIC_BANDS]     = {};
     bool  valid     = false;
     char  msg[160]  = {};
 };
@@ -4032,16 +4043,26 @@ static std::atomic<int>  g_micCalState{0}; // 0 idle, 1 running, 2 done
 static std::atomic<int>  g_micCalProg{0};
 static MicCalResult      g_micCalResult;
 static std::string       g_micCalDevNeedle;
-static int               g_micCalLegSel = 0;
-static std::vector<float>* g_micCalRec = nullptr;
+static int               g_micCalLegSel = 0; // combo selection (meter view)
+static int               g_micCalRunLeg = 0; // leg the running job calibrates
+static std::vector<float> g_micCalRec;
 static std::atomic<size_t> g_micCalRecW{0};
 static unsigned long long  g_micCalPlayIdx = 0;
 static float micCalToneAt(double t)
 {
     if (t < kMicCalLeadSec) return 0.0f;
-    const double u = t - kMicCalLeadSec;
+    double u = t - kMicCalLeadSec;
+    if (u < kMicCalSyncSec + kMicCalSyncGapSec) {
+        if (u >= kMicCalSyncSec) return 0.0f;
+        double env = 1.0;
+        const double fi = 0.006, fo = kMicCalSyncSec - 0.006;
+        if (u < fi) env = u / fi;
+        else if (u > fo) env = (kMicCalSyncSec - u) / (kMicCalSyncSec - fo);
+        return (float)(kMicCalAmp * env * sin(kTwoPi * kMicCalSyncHz * u));
+    }
+    u -= kMicCalSyncSec + kMicCalSyncGapSec;
     const int band = (int)(u / kMicCalSlotSec);
-    if (band < 0 || band >= 8) return 0.0f;
+    if (band < 0 || band >= TS_MIC_BANDS) return 0.0f;
     const double in = u - (double)band * kMicCalSlotSec;
     if (in >= kMicCalToneSec) return 0.0f;
     double env = 1.0;
@@ -4060,21 +4081,20 @@ static void micCalPlayCb(ma_device*, void* pOut, const void*, ma_uint32 frames)
         o[2 * i + 1] = s;
     }
     g_micCalPlayIdx += frames;
-    const double total = kMicCalLeadSec + 8.0 * kMicCalSlotSec;
     const double tEnd  = (double)g_micCalPlayIdx / (double)kSampleRate;
-    int pr = (int)(100.0 * tEnd / total);
+    int pr = (int)(100.0 * tEnd / kMicCalSweepSec);
     if (pr < 0) pr = 0;
     if (pr > 100) pr = 100;
     g_micCalProg.store(pr, std::memory_order_relaxed);
 }
 static void micCalCapCb(ma_device*, void*, const void* pIn, ma_uint32 frames)
 {
-    if (!pIn || !g_micCalRec) return;
+    if (!pIn) return;
     const float* s = (const float*)pIn;
     size_t w = g_micCalRecW.load(std::memory_order_relaxed);
-    const size_t n = g_micCalRec->size();
+    const size_t n = g_micCalRec.size();
     size_t k = 0;
-    while (k < frames && w < n) (*g_micCalRec)[w++] = s[k++];
+    while (k < frames && w < n) g_micCalRec[w++] = s[k++];
     g_micCalRecW.store(w, std::memory_order_release);
 }
 static bool micCalAnalyze(const float* x, size_t n, MicCalResult* R)
@@ -4089,31 +4109,85 @@ static bool micCalAnalyze(const float* x, size_t n, MicCalResult* R)
         snprintf(R->msg, sizeof(R->msg), "microphone heard nothing (silent input)");
         return false;
     }
-    const bool clip = maxAbs >= 0.99;
-    size_t onset = 0;
-    const double thr = maxAbs * 0.10;
-    for (size_t i = 0; i < n; ++i)
-        if (fabs((double)x[i]) > thr) { onset = i; break; }
+    // Find the 1 kHz sync beep. The correlation window is exactly the beep
+    // length, so the complex magnitude peaks at the beep's first sample.
+    const size_t syncLen = (size_t)(kMicCalSyncSec * (double)kSampleRate + 0.5);
+    const size_t hop     = (size_t)(0.005 * (double)kSampleRate + 0.5);
+    if (n < syncLen + hop) {
+        snprintf(R->msg, sizeof(R->msg), "recording too short");
+        return false;
+    }
+    std::vector<double> ct(syncLen), st(syncLen);
+    for (size_t k = 0; k < syncLen; ++k) {
+        const double ph = kTwoPi * kMicCalSyncHz * (double)k / (double)kSampleRate;
+        ct[k] = cos(ph);
+        st[k] = sin(ph);
+    }
+    // Pre-roll noise: the first 0.18 s of the recording is before the beep.
+    double noiseP = 0.0;
+    for (int j = 0; j < 3; ++j) {
+        const size_t s = (size_t)j * hop * 12; // 0, 60, 120 ms
+        if (s + syncLen > n) break;
+        double re = 0.0, im = 0.0;
+        for (size_t k = 0; k < syncLen; ++k) {
+            const double v = (double)x[s + k];
+            re += v * ct[k];
+            im -= v * st[k];
+        }
+        const double p = re * re + im * im;
+        if (p > noiseP) noiseP = p;
+    }
+    size_t searchEnd = (size_t)(1.8 * (double)kSampleRate);
+    if (searchEnd + syncLen > n) searchEnd = n - syncLen;
+    size_t markerStart = 0;
+    double bestP = -1.0;
+    for (size_t s = 0; s <= searchEnd; s += hop) {
+        double re = 0.0, im = 0.0;
+        for (size_t k = 0; k < syncLen; ++k) {
+            const double v = (double)x[s + k];
+            re += v * ct[k];
+            im -= v * st[k];
+        }
+        const double p = re * re + im * im;
+        if (p > bestP) { bestP = p; markerStart = s; }
+    }
+    if (bestP <= 0.0 || bestP < noiseP * 4.0) {
+        snprintf(R->msg, sizeof(R->msg),
+                 "could not hear the start beep -- check microphone and speaker volume");
+        return false;
+    }
+    const size_t sweepStart = markerStart + syncLen
+                            + (size_t)(kMicCalSyncGapSec * (double)kSampleRate + 0.5);
+    size_t nB = markerStart - (markerStart > (size_t)(0.02 * (double)kSampleRate)
+                             ? (size_t)(0.02 * (double)kSampleRate) : markerStart);
+    size_t nA = markerStart - (markerStart > (size_t)(0.17 * (double)kSampleRate)
+                             ? (size_t)(0.17 * (double)kSampleRate) : markerStart);
+    size_t nm = nB - nA;
+    if (nm < 240) {
+        nA = 0;
+        nB = markerStart < (size_t)(0.15 * (double)kSampleRate)
+           ? markerStart : (size_t)(0.15 * (double)kSampleRate);
+        nm = nB - nA;
+    }
     const size_t toneLen = (size_t)(kMicCalToneSec * (double)kSampleRate + 0.5);
     const size_t slotLen = (size_t)(kMicCalSlotSec * (double)kSampleRate + 0.5);
-    size_t nA = (onset > (size_t)(0.15 * (double)kSampleRate))
-              ? onset - (size_t)(0.15 * (double)kSampleRate) : 0;
-    size_t nB = (onset > (size_t)(0.01 * (double)kSampleRate))
-              ? onset - (size_t)(0.01 * (double)kSampleRate) : 0;
-    if (nB <= nA + 256) {
-        nA = 0;
-        nB = (n > 2400) ? 2400 : n;
-        if (nB > onset) nB = onset;
-    }
-    double level[8];
-    bool good[8];
-    int goodCount = 0;
-    for (int i = 0; i < 8; ++i) {
+    double level[TS_MIC_BANDS];
+    bool   good[TS_MIC_BANDS];
+    int goodCount = 0, clipCount = 0;
+    for (int i = 0; i < TS_MIC_BANDS; ++i) {
         level[i] = -200.0;
         good[i]  = false;
-        const size_t ts = onset + (size_t)i * slotLen + toneLen / 7;
+        const size_t cs = sweepStart + (size_t)i * slotLen;
+        const size_t ts = cs + toneLen / 7;
         const size_t tw = toneLen * 5 / 7;
-        if (ts + tw > n) break;
+        if (cs + toneLen > n || ts + tw > n) break;
+        double pk = 0.0;
+        for (size_t k = 0; k < toneLen; ++k) {
+            const double a = fabs((double)x[cs + k]);
+            if (a > pk) pk = a;
+        }
+        const bool bclip = (pk >= 0.99);
+        if (bclip) ++clipCount;
         const double f = TS_MIC_BAND_HZ[i];
         const double w = kTwoPi * f / (double)kSampleRate;
         double re = 0.0, im = 0.0;
@@ -4125,7 +4199,6 @@ static bool micCalAnalyze(const float* x, size_t n, MicCalResult* R)
         }
         const double p = 2.0 * (re * re + im * im) / ((double)tw * (double)tw);
         double nre = 0.0, nim = 0.0;
-        const size_t nm = (nB > nA) ? (nB - nA) : 0;
         for (size_t k = 0; k < nm; ++k) {
             const double ph = w * (double)k;
             const double v  = (double)x[nA + k];
@@ -4137,45 +4210,47 @@ static bool micCalAnalyze(const float* x, size_t n, MicCalResult* R)
         const double snr = 10.0 * log10((p + 1e-20) / (np + 1e-20));
         level[i] = 10.0 * log10(p + 1e-20);
         R->snrDb[i] = (float)snr;
-        good[i] = (snr >= 10.0) && (level[i] > -110.0) && !clip;
+        good[i] = (snr >= 10.0) && (level[i] > -110.0) && !bclip;
         if (good[i]) ++goodCount;
     }
     if (goodCount < 3) {
+        char cb[32] = "";
+        if (clipCount) snprintf(cb, sizeof(cb), ", %d clipped", clipCount);
         snprintf(R->msg, sizeof(R->msg),
-                 "too little signal (%d/8 bands above the noise floor%s)",
-                 goodCount, clip ? ", input clipped" : "");
+                 "too little signal: %d of %d bands above the noise floor%s",
+                 goodCount, TS_MIC_BANDS, cb);
         return false;
     }
-    double sorted[8];
+    double sorted[TS_MIC_BANDS];
     int ns = 0;
-    for (int i = 0; i < 8; ++i) if (good[i]) sorted[ns++] = level[i];
+    for (int i = 0; i < TS_MIC_BANDS; ++i) if (good[i]) sorted[ns++] = level[i];
     std::sort(sorted, sorted + ns);
     const double med = sorted[ns / 2];
-    double corr[8];
-    for (int i = 0; i < 8; ++i) corr[i] = good[i] ? -(level[i] - med) : 0.0;
-    for (int i = 0; i < 8; ++i) {
+    double corr[TS_MIC_BANDS];
+    for (int i = 0; i < TS_MIC_BANDS; ++i) corr[i] = good[i] ? -(level[i] - med) : 0.0;
+    for (int i = 0; i < TS_MIC_BANDS; ++i) {
         if (good[i]) continue;
         int l = i - 1;
         while (l >= 0 && !good[l]) --l;
         int r = i + 1;
-        while (r < 8 && !good[r]) ++r;
-        if      (l >= 0 && r < 8) corr[i] = 0.5 * (corr[l] + corr[r]);
-        else if (l >= 0)          corr[i] = corr[l];
-        else if (r < 8)           corr[i] = corr[r];
-        else                      corr[i] = 0.0;
+        while (r < TS_MIC_BANDS && !good[r]) ++r;
+        if      (l >= 0 && r < TS_MIC_BANDS) corr[i] = 0.5 * (corr[l] + corr[r]);
+        else if (l >= 0)                     corr[i] = corr[l];
+        else if (r < TS_MIC_BANDS)           corr[i] = corr[r];
+        else                                 corr[i] = 0.0;
     }
-    for (int i = 1; i < 8; ++i) {
+    for (int i = 1; i < TS_MIC_BANDS; ++i) {
         if (corr[i] > corr[i - 1] + 6.0) corr[i] = corr[i - 1] + 6.0;
         if (corr[i] < corr[i - 1] - 6.0) corr[i] = corr[i - 1] - 6.0;
     }
-    for (int i = 6; i >= 0; --i) {
+    for (int i = TS_MIC_BANDS - 2; i >= 0; --i) {
         if (corr[i] > corr[i + 1] + 6.0) corr[i] = corr[i + 1] + 6.0;
         if (corr[i] < corr[i + 1] - 6.0) corr[i] = corr[i + 1] - 6.0;
     }
-    for (int i = 0; i < 8; ++i) sorted[i] = corr[i];
-    std::sort(sorted, sorted + 8);
-    const double cmed = sorted[4];
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < TS_MIC_BANDS; ++i) sorted[i] = corr[i];
+    std::sort(sorted, sorted + TS_MIC_BANDS);
+    const double cmed = sorted[TS_MIC_BANDS / 2];
+    for (int i = 0; i < TS_MIC_BANDS; ++i) {
         double c = corr[i] - cmed;
         if (c < -12.0) c = -12.0;
         if (c >  12.0) c =  12.0;
@@ -4183,8 +4258,12 @@ static bool micCalAnalyze(const float* x, size_t n, MicCalResult* R)
         R->ok[i]     = good[i];
     }
     R->valid = true;
-    snprintf(R->msg, sizeof(R->msg), "%d/8 bands above the noise floor%s",
-             goodCount, clip ? " (input clipped)" : "");
+    if (clipCount)
+        snprintf(R->msg, sizeof(R->msg), "%d/%d bands above the noise floor, %d clipped",
+                 goodCount, TS_MIC_BANDS, clipCount);
+    else
+        snprintf(R->msg, sizeof(R->msg), "%d/%d bands above the noise floor",
+                 goodCount, TS_MIC_BANDS);
     return true;
 }
 static bool micCalRun(const std::string& micNeedle, int leg, MicCalResult& out)
@@ -4238,8 +4317,7 @@ static bool micCalRun(const std::string& micNeedle, int leg, MicCalResult& out)
         ma_context_uninit(&ctx);
         return false;
     }
-    std::vector<float> rec((size_t)kMicCalRecSec * (size_t)kSampleRate, 0.0f);
-    g_micCalRec = &rec;
+    g_micCalRec.assign((size_t)(kMicCalRecSec * (double)kSampleRate + 0.5), 0.0f);
     g_micCalRecW.store(0, std::memory_order_relaxed);
     g_micCalPlayIdx = 0;
     g_micCalProg.store(0, std::memory_order_relaxed);
@@ -4257,7 +4335,6 @@ static bool micCalRun(const std::string& micNeedle, int leg, MicCalResult& out)
     ma_result cr = ma_device_init(&ctx, &cc, &capDev);
     if (cr != MA_SUCCESS) {
         snprintf(out.msg, sizeof(out.msg), "cannot open microphone: %s", ma_result_description(cr));
-        g_micCalRec = nullptr;
         ma_context_uninit(&ctx);
         return false;
     }
@@ -4276,32 +4353,29 @@ static bool micCalRun(const std::string& micNeedle, int leg, MicCalResult& out)
         snprintf(out.msg, sizeof(out.msg), "cannot open speaker for the test tones: %s",
                  ma_result_description(pr));
         ma_device_uninit(&capDev);
-        g_micCalRec = nullptr;
         ma_context_uninit(&ctx);
         return false;
     }
     ma_device_start(&capDev);
-    Sleep(250);
+    Sleep(300);
     ma_device_start(&playDev);
-    const double totalSec = kMicCalLeadSec + 8.0 * kMicCalSlotSec;
-    Sleep((DWORD)((totalSec + 0.45) * 1000.0));
+    Sleep((DWORD)((kMicCalSweepSec + 0.45) * 1000.0));
     ma_device_stop(&playDev);
     ma_device_stop(&capDev);
     ma_device_uninit(&playDev);
     ma_device_uninit(&capDev);
     const size_t got = g_micCalRecW.load(std::memory_order_acquire);
-    g_micCalRec = nullptr;
     ma_context_uninit(&ctx);
     if (got < 4800) {
         snprintf(out.msg, sizeof(out.msg), "microphone captured no audio");
         return false;
     }
-    return micCalAnalyze(rec.data(), got, &out);
+    return micCalAnalyze(g_micCalRec.data(), got, &out);
 }
 static DWORD WINAPI micCalThread(LPVOID)
 {
     const std::string needle = g_micCalDevNeedle;
-    const int leg = g_micCalLegSel;
+    const int leg = g_micCalRunLeg;
     MicCalResult r;
     const bool ok = micCalRun(needle, leg, r);
     if (!ok && !r.msg[0]) snprintf(r.msg, sizeof(r.msg), "calibration failed");
@@ -5005,7 +5079,7 @@ static HWND mkSlider(HWND w, int id, int x, int y, int cw, int lo, int hi) {
     regPage(h);
     return h;
 }
-// v9.21.0 MIC CAL page: one minimal double-buffered 8-band meter. No timer
+// v9.21.0 MIC CAL page: one minimal double-buffered 9-band meter. No timer
 // animation, no erase flash: WM_ERASEBKGND returns 1 and the paint renders to
 // an off-screen bitmap, then BitBlts it in one pass.
 static void guiMicMeterPaint(HWND h)
@@ -5251,10 +5325,10 @@ static std::string cfgValueText(const std::string& key) {
     else if (key == "chime_gain")        { snprintf(b, 64, "%g", g_cfg.chimeGain); return b; }
     else if (key == "leg_cal_on")        return boolText(g_cfg.legCalOn);
     else if (key == "leg_cal_mic")       return g_cfg.legCalMic;
-    else if (key.size() == 11 && key.compare(0, 3, "leg") == 0 &&
+    else if (key.size() == 10 && key.compare(0, 3, "leg") == 0 &&
              (key[3] == '1' || key[3] == '2' || key[3] == '3') &&
              key.compare(4, 5, "_cal_") == 0 &&
-             key[9] >= '1' && key[9] <= '8') {
+             key[9] >= '1' && key[9] <= '9') {
         snprintf(b, 64, "%.2f", g_cfg.legCalDb[key[3] - '1'][key[9] - '1']); return b;
     }
     else if (key == "center_eq_freq")    { snprintf(b, 64, "%g", g_cfg.centerEqFreq); return b; }
@@ -5313,11 +5387,11 @@ static const char* kIniKeys[] = {
     "chimes", "chime_gain",
     "leg_cal_on", "leg_cal_mic",
     "leg1_cal_1", "leg1_cal_2", "leg1_cal_3", "leg1_cal_4",
-    "leg1_cal_5", "leg1_cal_6", "leg1_cal_7", "leg1_cal_8",
+    "leg1_cal_5", "leg1_cal_6", "leg1_cal_7", "leg1_cal_8", "leg1_cal_9",
     "leg2_cal_1", "leg2_cal_2", "leg2_cal_3", "leg2_cal_4",
-    "leg2_cal_5", "leg2_cal_6", "leg2_cal_7", "leg2_cal_8",
+    "leg2_cal_5", "leg2_cal_6", "leg2_cal_7", "leg2_cal_8", "leg2_cal_9",
     "leg3_cal_1", "leg3_cal_2", "leg3_cal_3", "leg3_cal_4",
-    "leg3_cal_5", "leg3_cal_6", "leg3_cal_7", "leg3_cal_8",
+    "leg3_cal_5", "leg3_cal_6", "leg3_cal_7", "leg3_cal_8", "leg3_cal_9",
     "gui_theme",
     "startup_engine",
     "gui_window_x",
@@ -5492,6 +5566,10 @@ static DWORD WINAPI guiEngineThread(LPVOID) {
 }
 static void guiStartEngine(HWND w) {
     if (g_engState.load() != 0) return;
+    if (g_micCalState.load(std::memory_order_acquire) != 0) {
+        guiSetStatus(g_hwnd, "leg calibration is running -- wait for it to finish");
+        return;
+    }
     cfgFromControls(w);
     cfgSanitize();
     if (g_cfg.inputDevice.empty() || g_cfg.outputDevice1.empty()) {
@@ -5653,7 +5731,7 @@ static void guiBuildPages(HWND w) {
          "so loud center peaks may clip first -- lower gain_center if they\n"
          "do. Keep-alive and chime are NOT equalized (UI cues, not dialogue).", 20);
     g_tab = 3;
-    header(w, COLA_X, KHDR_Y, "LEG CALIBRATION -- RSC-8");
+    header(w, COLA_X, KHDR_Y, "LEG CALIBRATION -- RSC-9");
     {
         mkLabel(w, 0, COLA_X, KROW0 + 2, LBL_W, "output leg", g_fUI);
         HWND cb = mkCombo(w, IDC_MIC_LEG, COLA_X + LBL_W + 6, KROW0, true);
@@ -5676,10 +5754,10 @@ static void guiBuildPages(HWND w) {
     mkLabel(w, IDC_MIC_STATUS, COLA_X, 400, 820,
             "no calibration yet -- stop the engine, pick a leg, then press CALIBRATE", g_fSml, 32);
     note(w, COLA_X, 434,
-         "RSC-8 plays eight octave tones (63 Hz..8 kHz) through the selected leg's speaker and records\n"
-         "them with any microphone: no calibration microphone is needed. It inverse-EQs that leg's\n"
-         "output so the speaker measures flat enough in 8 bands. Boosting weak bands costs headroom,\n"
-         "so overall speaker amplitude may need to drop -- keep the trace below clipping.", 4);
+         "RSC-9 plays nine tones (63 Hz..13 kHz) through the selected leg's\n"
+         "speaker; a short beep marks the start. Any microphone works: the\n"
+         "inverse curve becomes the leg's output EQ. Weak bands get boosted,\n"
+         "which costs headroom: speaker amplitude may need to drop -- no clip.", 4);
 }
 static void guiShowPage(HWND w, int p);
 static Gdiplus::GraphicsPath* guiRoundPathRaw(const Gdiplus::RectF& r, float rad) {
@@ -6366,7 +6444,7 @@ static void guiRestoreWindow() {
 }
 static void guiHideToTray(HWND w) {
     guiCaptureWindowPos(w);
-    KillTimer(w, 1);
+    if (g_micCalState.load(std::memory_order_acquire) == 0) KillTimer(w, 1);
     trayAdd();
     ShowWindow(w, SW_HIDE);
 }
@@ -6868,10 +6946,17 @@ static LRESULT CALLBACK guiWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                     guiSetStatus(w, "stop the engine first -- calibration needs the leg's speaker");
                     return 0;
                 }
+                if (MessageBoxA(w,
+                        "Some speakers' frequencies will be LOUD.\n\n"
+                        "Please don't play this in a quiet room.\n\n"
+                        "Play the test tones through the selected leg's speaker now?",
+                        "Calibrate leg", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK)
+                    return 0;
                 if (HWND lc = GetDlgItem(w, IDC_MIC_LEG)) {
                     const LRESULT sel = SendMessageA(lc, CB_GETCURSEL, 0, 0);
                     if (sel >= 0 && sel < 3) g_micCalLegSel = (int)sel;
                 }
+                g_micCalRunLeg = g_micCalLegSel;
                 char dev[256] = "";
                 if (HWND cb = GetDlgItem(w, IDC_MIC_DEV))
                     GetWindowTextA(cb, dev, sizeof(dev));
@@ -6880,7 +6965,7 @@ static LRESULT CALLBACK guiWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 g_micCalResult = MicCalResult();
                 g_micCalProg.store(0);
                 g_micCalState.store(1, std::memory_order_release);
-                guiSetStatus(w, "calibrating leg -- playing 8 test tones through its speaker");
+                guiSetStatus(w, "calibrating leg -- playing 9 test tones through its speaker");
                 if (HWND m = GetDlgItem(w, IDC_MIC_METER)) InvalidateRect(m, nullptr, FALSE);
                 HANDLE h = CreateThread(nullptr, 0, micCalThread, nullptr, 0, nullptr);
                 if (h) CloseHandle(h);
@@ -6958,25 +7043,26 @@ static LRESULT CALLBACK guiWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             if (pr != lastProg) {
                 lastProg = pr;
                 char b[96];
-                snprintf(b, sizeof(b), "calibrating microphone... %d%%", pr);
+                snprintf(b, sizeof(b), "calibrating leg... %d%%", pr);
                 guiSetStatus(w, b);
                 if (HWND m = GetDlgItem(w, IDC_MIC_METER)) InvalidateRect(m, nullptr, FALSE);
             }
         } else if (g_micCalState.load(std::memory_order_acquire) == 2) {
             g_micCalState.store(0, std::memory_order_relaxed);
             const MicCalResult r = g_micCalResult;
+            const int runLeg = (g_micCalRunLeg >= 0 && g_micCalRunLeg < 3) ? g_micCalRunLeg : 0;
             if (r.valid) {
-                for (int i = 0; i < 8; ++i) g_cfg.legCalDb[g_micCalLegSel][i] = r.corrDb[i];
+                for (int i = 0; i < TS_MIC_BANDS; ++i) g_cfg.legCalDb[runLeg][i] = r.corrDb[i];
                 g_cfg.legCalOn = true;
                 g_tog[IDC_MIC_TOGGLE] = true;
                 guiRepaint(w, IDC_MIC_TOGGLE);
-                legCalEqInit();
-                guiSaveIni();
+                if (g_engState.load() == 0) legCalEqInit();
             }
+            guiSaveIni();
             char b[220];
             if (r.valid)
                 snprintf(b, sizeof(b), "leg%d calibrated: %s -- inverse EQ saved (start engine to apply)",
-                         g_micCalLegSel + 1, r.msg);
+                         runLeg + 1, r.msg);
             else
                 snprintf(b, sizeof(b), "calibration failed: %s",
                          r.msg[0] ? r.msg : "no usable signal");
@@ -6984,6 +7070,7 @@ static LRESULT CALLBACK guiWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             guiSetStatus(w, b);
             tlog("[twinspeak] mic cal     : %s\n", b);
             if (HWND m = GetDlgItem(w, IDC_MIC_METER)) InvalidateRect(m, nullptr, FALSE);
+            if (!IsWindowVisible(w)) KillTimer(w, 1);
         }
         if (g_engThread && WaitForSingleObject(g_engThread, 0) == WAIT_OBJECT_0) {
             CloseHandle(g_engThread);
