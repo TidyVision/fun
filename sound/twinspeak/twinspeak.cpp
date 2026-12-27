@@ -182,11 +182,13 @@ struct Config {
     bool        yieldDefault    = true;
     bool        powerGuard     = true;
     bool        dropCorrect    = true;
-    // v9.21.0 LEG CALIBRATION (RSC-9): per-leg inverse-EQ gains in dB. The
+    // v9.21.0 LEG CALIBRATION (RSC-21): per-leg inverse-EQ gains in dB. The
     // microphone only measures the speaker; the correction shapes the leg's
-    // output. Positive gains boost weak bands and cost headroom.
+    // output. Positive gains boost weak bands and cost headroom. Bands are
+    // one-third octaves from 200 Hz to 20 kHz; bass below 200 Hz is left alone.
     bool        legCalOn        = true;
     float       legCalDb[3][TS_MIC_BANDS] = {};
+    int         legCalBands     = 0; // band layout the saved gains belong to
     std::string legCalMic;
 };
 static Config g_cfg;
@@ -1077,7 +1079,7 @@ static DWORD WINAPI powerThread(LPVOID) {
     while (GetMessageW(&m, nullptr, 0, 0) > 0) { TranslateMessage(&m); DispatchMessageW(&m); }
     return 0;
 }
-// v9.21.0: one 9-band inverse-EQ state per output leg (leg1/leg2/leg3).
+// v9.21.0: one 21-band inverse-EQ state per output leg (leg1/leg2/leg3).
 static TsMicCalState g_legCalEq[3];
 static void legCalEqInit() {
     for (int i = 0; i < 3; ++i) {
@@ -1598,7 +1600,7 @@ static void bufferSwitchFill(int idx, float* out, size_t frameCount) {
             if (idx < 3) tsMicCalReset(g_legCalEq[idx]);
         } else {
             mixBlock(idx, mixSrc, dst, produced);
-            // v9.21.0 leg inverse-EQ (RSC-9) on the mixed leg output, before
+            // v9.21.0 leg inverse-EQ (RSC-21) on the mixed leg output, before
             // the keep-alive/chime stage. Off or zero gains = no processing.
             if (idx < 3 && g_cfg.legCalOn && tsMicCalAnyActive(g_legCalEq[idx]))
                 tsMicCalProcess2(dst, produced, g_legCalEq[idx]);
@@ -3445,6 +3447,28 @@ static void writeTemplate(const char* path) {
         "gui_window_y = -99999\n");
     fclose(f);
 }
+static bool parseLegCalKey(const std::string& key, int* leg, int* band)
+{
+    if (key.size() < 10 || key.size() > 11) return false;
+    if (key.compare(0, 3, "leg") != 0) return false;
+    if (key[3] < '1' || key[3] > '3') return false;
+    if (key.compare(4, 5, "_cal_") != 0) return false;
+    for (size_t i = 9; i < key.size(); ++i)
+        if (key[i] < '0' || key[i] > '9') return false;
+    if (key[9] == '0') return false;
+    const int n = atoi(key.c_str() + 9);
+    if (n < 1 || n > TS_MIC_BANDS) return false;
+    *leg = key[3] - '1';
+    *band = n - 1;
+    return true;
+}
+static bool legCalKeySet(const std::string& key, const std::string& val)
+{
+    int leg = 0, band = 0;
+    if (!parseLegCalKey(key, &leg, &band)) return false;
+    g_cfg.legCalDb[leg][band] = (float)atof(val.c_str());
+    return true;
+}
 static void cfgSanitize() {
     if (g_cfg.delay1Ms < 0.0f)   g_cfg.delay1Ms = 0.0f;
     if (g_cfg.delay1Ms > 1000.0f) g_cfg.delay1Ms = 1000.0f;
@@ -3452,6 +3476,11 @@ static void cfgSanitize() {
     if (g_cfg.delay2Ms > 1000.0f) g_cfg.delay2Ms = 1000.0f;
     if (g_cfg.offset3Ms < 0.0f)   g_cfg.offset3Ms = 0.0f;
     if (g_cfg.offset3Ms > 1000.0f) g_cfg.offset3Ms = 1000.0f;
+    if (g_cfg.legCalBands != TS_MIC_BANDS) {
+        // Saved gains from an older band layout do not match these bands.
+        memset(g_cfg.legCalDb, 0, sizeof(g_cfg.legCalDb));
+        g_cfg.legCalBands = TS_MIC_BANDS;
+    }
     for (int l = 0; l < 3; ++l)
         for (int i = 0; i < TS_MIC_BANDS; ++i) {
             if (g_cfg.legCalDb[l][i] < -18.0f) g_cfg.legCalDb[l][i] = -18.0f;
@@ -3544,12 +3573,8 @@ static bool loadIni(const char* path) {
         else if (key == "chime_gain")     g_cfg.chimeGain     = (float)atof(val.c_str());
         else if (key == "leg_cal_on")     g_cfg.legCalOn  = !isOff(val);
         else if (key == "leg_cal_mic")    g_cfg.legCalMic = val;
-        else if (key.size() == 10 && key.compare(0, 3, "leg") == 0 &&
-                 (key[3] == '1' || key[3] == '2' || key[3] == '3') &&
-                 key.compare(4, 5, "_cal_") == 0 &&
-                 key[9] >= '1' && key[9] <= '9') {
-            g_cfg.legCalDb[key[3] - '1'][key[9] - '1'] = (float)atof(val.c_str());
-        }
+        else if (key == "leg_cal_bands")  g_cfg.legCalBands = atoi(val.c_str());
+        else if (legCalKeySet(key, val)) { }
         else if (key == "gui_theme") {
             g_themeSaved = atoi(val.c_str());
             if (g_themeSaved < 0 || g_themeSaved > 10) g_themeSaved = 0;
@@ -4006,19 +4031,21 @@ static void printLegDevice(int idx) {
     }
 }
 // ===========================================================================
-// v9.21.0 LEG CALIBRATION -- RSC-9 (Reciprocal Sweep Calibration, 9 bands)
+// v9.21.0 LEG CALIBRATION -- RSC-21 (Reciprocal Sweep Calibration, 21 bands)
 //
 // Calibrates ANY output leg's speaker with ANY microphone (no calibration
-// microphone needed): nine tones (63 Hz..13 kHz) are played through that
-// leg's device and recorded by the microphone. Each band's level is
-// referenced to the MEDIAN of the nine, so the microphone's own sensitivity
-// and gain cancel out; what remains is the speaker's relative response. The
-// inverse of that curve becomes the leg's 9-band correction EQ, applied to
-// the leg's mixed output (tsMicCalProcess2, SSE2). Boosting a weak band is
-// paid for with headroom, so the speaker's usable amplitude may drop.
+// microphone needed): twenty-one third-octave tones (200 Hz..20 kHz) are
+// played through that leg's device and recorded by the microphone. Bass
+// below 200 Hz is not played and not equalized: it is left alone. Each
+// band's level is referenced to the MEDIAN of the twenty-one, so the
+// microphone's own sensitivity and gain cancel out; what remains is the
+// speaker's relative response. The inverse of that curve becomes the leg's
+// 21-band correction EQ, applied to the leg's mixed output
+// (tsMicCalProcess2, SSE2). Boosting a weak band is paid for with headroom,
+// so the speaker's usable amplitude may drop.
 // A short 1 kHz beep before the sweep marks the start time: aligning on the
-// sweep itself failed when the first band (63 Hz) was much quieter than the
-// loudest band, because the old onset threshold skipped the weak bands.
+// sweep itself failed when a weak low band was skipped by the old onset
+// threshold.
 // ===========================================================================
 static constexpr double kMicCalLeadSec    = 0.20;
 static constexpr double kMicCalSyncHz     = 1000.0;
@@ -4031,7 +4058,7 @@ static constexpr double kMicCalSweepSec   = kMicCalLeadSec + kMicCalSyncSec
                                           + kMicCalSyncGapSec
                                           + (double)TS_MIC_BANDS * kMicCalSlotSec;
 static constexpr float  kMicCalAmp        = 0.25f;
-static constexpr double kMicCalRecSec     = 6.0;
+static constexpr double kMicCalRecSec     = 11.0;
 struct MicCalResult {
     float corrDb[TS_MIC_BANDS] = {};
     float snrDb[TS_MIC_BANDS]  = {};
@@ -5079,7 +5106,7 @@ static HWND mkSlider(HWND w, int id, int x, int y, int cw, int lo, int hi) {
     regPage(h);
     return h;
 }
-// v9.21.0 MIC CAL page: one minimal double-buffered 9-band meter. No timer
+// v9.21.0 MIC CAL page: one minimal double-buffered 21-band meter. No timer
 // animation, no erase flash: WM_ERASEBKGND returns 1 and the paint renders to
 // an off-screen bitmap, then BitBlts it in one pass.
 static void guiMicMeterPaint(HWND h)
@@ -5311,6 +5338,13 @@ static void guiFillCombos(HWND w) {
 static std::string boolText(bool b) { return b ? "on" : "off"; }
 static std::string cfgValueText(const std::string& key) {
     char b[512];
+    {
+        int leg = 0, band = 0;
+        if (parseLegCalKey(key, &leg, &band)) {
+            snprintf(b, 64, "%.2f", g_cfg.legCalDb[leg][band]);
+            return b;
+        }
+    }
     if      (key == "delay1_ms")         { snprintf(b, 64, "%g", g_cfg.delay1Ms); return b; }
     else if (key == "delay2_ms")         { snprintf(b, 64, "%g", g_cfg.delay2Ms); return b; }
     else if (key == "offset3_ms")        { snprintf(b, 64, "%g", g_cfg.offset3Ms); return b; }
@@ -5325,12 +5359,7 @@ static std::string cfgValueText(const std::string& key) {
     else if (key == "chime_gain")        { snprintf(b, 64, "%g", g_cfg.chimeGain); return b; }
     else if (key == "leg_cal_on")        return boolText(g_cfg.legCalOn);
     else if (key == "leg_cal_mic")       return g_cfg.legCalMic;
-    else if (key.size() == 10 && key.compare(0, 3, "leg") == 0 &&
-             (key[3] == '1' || key[3] == '2' || key[3] == '3') &&
-             key.compare(4, 5, "_cal_") == 0 &&
-             key[9] >= '1' && key[9] <= '9') {
-        snprintf(b, 64, "%.2f", g_cfg.legCalDb[key[3] - '1'][key[9] - '1']); return b;
-    }
+    else if (key == "leg_cal_bands")     { snprintf(b, 64, "%d", TS_MIC_BANDS); return b; }
     else if (key == "center_eq_freq")    { snprintf(b, 64, "%g", g_cfg.centerEqFreq); return b; }
     else if (key == "center_eq_gain")    { snprintf(b, 64, "%g", g_cfg.centerEqGain); return b; }
     else if (key == "center_eq_q")       { snprintf(b, 64, "%g", g_cfg.centerEqQ); return b; }
@@ -5385,13 +5414,7 @@ static const char* kIniKeys[] = {
     "eq_slot4_on", "eq_slot4_freq", "eq_slot4_gain", "eq_slot4_q",
     "eq_slot5_on", "eq_slot5_freq", "eq_slot5_gain", "eq_slot5_q",
     "chimes", "chime_gain",
-    "leg_cal_on", "leg_cal_mic",
-    "leg1_cal_1", "leg1_cal_2", "leg1_cal_3", "leg1_cal_4",
-    "leg1_cal_5", "leg1_cal_6", "leg1_cal_7", "leg1_cal_8", "leg1_cal_9",
-    "leg2_cal_1", "leg2_cal_2", "leg2_cal_3", "leg2_cal_4",
-    "leg2_cal_5", "leg2_cal_6", "leg2_cal_7", "leg2_cal_8", "leg2_cal_9",
-    "leg3_cal_1", "leg3_cal_2", "leg3_cal_3", "leg3_cal_4",
-    "leg3_cal_5", "leg3_cal_6", "leg3_cal_7", "leg3_cal_8", "leg3_cal_9",
+    "leg_cal_on", "leg_cal_mic", "leg_cal_bands",
     "gui_theme",
     "startup_engine",
     "gui_window_x",
@@ -5405,7 +5428,16 @@ static bool guiSaveIni() {
         fclose(f);
         CopyFileA(g_guiIniPath.c_str(), (g_guiIniPath + ".bak").c_str(), FALSE);
     }
-    bool seen[sizeof(kIniKeys) / sizeof(kIniKeys[0])] = { false };
+    std::vector<std::string> keys;
+    for (size_t k = 0; k < sizeof(kIniKeys) / sizeof(kIniKeys[0]); ++k)
+        keys.push_back(kIniKeys[k]);
+    for (int l = 1; l <= 3; ++l)
+        for (int b = 1; b <= TS_MIC_BANDS; ++b) {
+            char kb[24];
+            snprintf(kb, sizeof(kb), "leg%d_cal_%d", l, b);
+            keys.push_back(kb);
+        }
+    std::vector<bool> seen(keys.size(), false);
     std::string out;
     for (size_t i = 0; i < lines.size(); ++i) {
         const std::string& s = lines[i];
@@ -5418,8 +5450,8 @@ static bool guiSaveIni() {
         size_t keyIdx = 0;
         if (eq != std::string::npos) {
             key = lower(trim(head.substr(0, eq)));
-            for (size_t k = 0; k < sizeof(kIniKeys) / sizeof(kIniKeys[0]); ++k)
-                if (key == kIniKeys[k]) { isKey = true; keyIdx = k; break; }
+            for (size_t k = 0; k < keys.size(); ++k)
+                if (key == keys[k]) { isKey = true; keyIdx = k; break; }
         }
         if (isKey) {
             seen[keyIdx] = true;
@@ -5429,10 +5461,10 @@ static bool guiSaveIni() {
         out += s;
     }
     bool appended = false;
-    for (size_t k = 0; k < sizeof(kIniKeys) / sizeof(kIniKeys[0]); ++k) {
+    for (size_t k = 0; k < keys.size(); ++k) {
         if (seen[k]) continue;
         if (!appended) { out += "\r\n; added by the twinspeak control window\r\n"; appended = true; }
-        out += std::string(kIniKeys[k]) + " = " + cfgValueText(kIniKeys[k]) + "\r\n";
+        out += keys[k] + " = " + cfgValueText(keys[k]) + "\r\n";
     }
     FILE* f = fopen(g_guiIniPath.c_str(), "w");
     if (!f) return false;
@@ -5731,7 +5763,7 @@ static void guiBuildPages(HWND w) {
          "so loud center peaks may clip first -- lower gain_center if they\n"
          "do. Keep-alive and chime are NOT equalized (UI cues, not dialogue).", 20);
     g_tab = 3;
-    header(w, COLA_X, KHDR_Y, "LEG CALIBRATION -- RSC-9");
+    header(w, COLA_X, KHDR_Y, "LEG CALIBRATION -- RSC-21");
     {
         mkLabel(w, 0, COLA_X, KROW0 + 2, LBL_W, "output leg", g_fUI);
         HWND cb = mkCombo(w, IDC_MIC_LEG, COLA_X + LBL_W + 6, KROW0, true);
@@ -5754,10 +5786,10 @@ static void guiBuildPages(HWND w) {
     mkLabel(w, IDC_MIC_STATUS, COLA_X, 400, 820,
             "no calibration yet -- stop the engine, pick a leg, then press CALIBRATE", g_fSml, 32);
     note(w, COLA_X, 434,
-         "RSC-9 plays nine tones (63 Hz..13 kHz) through the selected leg's\n"
+         "RSC-21 plays 21 tones (200 Hz..20 kHz) through the selected leg's\n"
          "speaker; a short beep marks the start. Any microphone works: the\n"
-         "inverse curve becomes the leg's output EQ. Weak bands get boosted,\n"
-         "which costs headroom: speaker amplitude may need to drop -- no clip.", 4);
+         "inverse curve becomes its output EQ. Bass below 200 Hz is left alone.\n"
+         "Weak bands get boosted, which costs headroom -- do not let it clip.", 4);
 }
 static void guiShowPage(HWND w, int p);
 static Gdiplus::GraphicsPath* guiRoundPathRaw(const Gdiplus::RectF& r, float rad) {
@@ -6965,7 +6997,7 @@ static LRESULT CALLBACK guiWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 g_micCalResult = MicCalResult();
                 g_micCalProg.store(0);
                 g_micCalState.store(1, std::memory_order_release);
-                guiSetStatus(w, "calibrating leg -- playing 9 test tones through its speaker");
+                guiSetStatus(w, "calibrating leg -- playing 21 test tones through its speaker");
                 if (HWND m = GetDlgItem(w, IDC_MIC_METER)) InvalidateRect(m, nullptr, FALSE);
                 HANDLE h = CreateThread(nullptr, 0, micCalThread, nullptr, 0, nullptr);
                 if (h) CloseHandle(h);
@@ -7053,6 +7085,7 @@ static LRESULT CALLBACK guiWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             const int runLeg = (g_micCalRunLeg >= 0 && g_micCalRunLeg < 3) ? g_micCalRunLeg : 0;
             if (r.valid) {
                 for (int i = 0; i < TS_MIC_BANDS; ++i) g_cfg.legCalDb[runLeg][i] = r.corrDb[i];
+                g_cfg.legCalBands = TS_MIC_BANDS;
                 g_cfg.legCalOn = true;
                 g_tog[IDC_MIC_TOGGLE] = true;
                 guiRepaint(w, IDC_MIC_TOGGLE);

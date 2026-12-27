@@ -19,9 +19,14 @@
 #define TS_NOVEC
 #endif
 
-static constexpr int TS_MIC_BANDS = 9;
-static constexpr double TS_MIC_BAND_HZ[TS_MIC_BANDS] =
-    { 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 13000.0 };
+static constexpr int TS_MIC_BANDS = 21;
+// One-third-octave nominal centres, 200 Hz..20 kHz. Bass below 200 Hz is
+// not measured and not equalized.
+static constexpr double TS_MIC_BAND_HZ[TS_MIC_BANDS] = {
+    200.0, 250.0, 315.0, 400.0, 500.0, 630.0, 800.0,
+    1000.0, 1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0,
+    5000.0, 6300.0, 8000.0, 10000.0, 12500.0, 16000.0, 20000.0
+};
 
 // ---------------------------------------------------------------------------
 // 1. Volume-follow scaling (bufferSwitchFill: whole 8ch block *= g)
@@ -145,11 +150,12 @@ static inline void tsApplyMask8(float* p, size_t frames, const float* mask8)
 }
 
 // ---------------------------------------------------------------------------
-// 4. 9-band leg correction EQ (inverse-EQ of a speaker), stereo SSE2.
-//    Nine octave peaking bands (RBJ, Q = 1.414) shape the leg's stereo output
-//    (L/R in the low two lanes of each vector). The scalar twin runs the same
-//    recurrence per channel; both are bit-identical. The upper two lanes stay
-//    zero (they give 16-byte aligned loads without a shuffle).
+// 4. 21-band leg correction EQ (inverse-EQ of a speaker), stereo SSE2.
+//    Twenty-one third-octave peaking bands (RBJ, Q = 4.318 = 1/3 octave)
+//    shape the leg's stereo output (L/R in the low two lanes of each vector).
+//    The scalar twin runs the same recurrence per channel; both are
+//    bit-identical. The upper two lanes stay zero (they give 16-byte aligned
+//    loads without a shuffle).
 // ---------------------------------------------------------------------------
 struct TsMicCalState {
     alignas(16) float z1[TS_MIC_BANDS][4];
@@ -188,7 +194,7 @@ static inline void tsMicCalSetGains(TsMicCalState& st, const float* gainsDb, dou
         }
         const double A     = pow(10.0, (double)g / 40.0);
         const double w0    = 6.2831853071795864769 * TS_MIC_BAND_HZ[s] / rate;
-        const double alpha = sin(w0) / (2.0 * 1.4142135623730951);
+        const double alpha = sin(w0) / (2.0 * 4.318473091398109); // 1/3 octave
         const double c     = cos(w0);
         const double b0 = 1.0 + alpha * A, b1 = -2.0 * c, b2 = 1.0 - alpha * A;
         const double a0 = 1.0 + alpha / A, a1 = -2.0 * c, a2 = 1.0 - alpha / A;

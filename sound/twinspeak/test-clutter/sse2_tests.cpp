@@ -105,11 +105,14 @@ int main()
         report("bitZero8 (zeros)", s, v, n * sizeof(float));
     }
 
-    // 4. leg correction EQ: 9 bands, stereo leg output (the hot leg mix path)
+    // 4. leg correction EQ: 21 bands, stereo leg output (the hot leg mix path)
     {
         const size_t frames = 480, n = frames * 2;
-        const float gains[TS_MIC_BANDS] =
-            { 3.5f, -2.0f, 1.0f, -4.5f, 2.5f, -1.25f, 5.0f, -3.0f, 1.5f };
+        const float gains[TS_MIC_BANDS] = {
+            3.5f, -2.0f, 1.0f, -4.5f, 2.5f, -1.25f, 5.0f,
+            -3.0f, 1.5f, -0.5f, 2.0f, -1.5f, 4.0f, -2.5f,
+            0.75f, -1.0f, 3.0f, -0.25f, 1.25f, -2.0f, 2.5f
+        };
         std::vector<float> a(n), b(n);
         for (size_t i = 0; i < n; ++i) a[i] = b[i] = (float)sin(0.017 * (double)i) * 0.25f;
         TsMicCalState sa = {}, sb = {};
@@ -120,7 +123,7 @@ int main()
         if (memcmp(a.data(), b.data(), n * sizeof(float)) != 0) { printf("FAIL legEQ bit-exact\n"); ++g_fail; }
         const double s = bestNs([&] { tsMicCalProcess2Scalar(a.data(), frames, sa); }, 4000);
         const double v = bestNs([&] { tsMicCalProcess2SSE2(b.data(), frames, sb); }, 4000);
-        report("leg EQ stereo 9 bands", s, v, n * sizeof(float));
+        report("leg EQ stereo 21 bands", s, v, n * sizeof(float));
     }
 
     printf("\n%s\n", g_fail ? "RESULT: FAIL" : "RESULT: PASS (all kernels bit-exact)");
