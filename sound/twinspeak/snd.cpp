@@ -1115,7 +1115,7 @@ static size_t pktResample(Leg& L, const float* sc, size_t n, float* dst8, size_t
         const double h01 = -2.0*t3 + 3.0*t2;
         const double h11 =        t3 -       t2;
         float* o = dst8 + j * (size_t)kInCh;
-#if TS_HAVE_SSE2
+
         // Four channels per SSE2 double vector, same operation order as the
         // scalar loop so every sample stays bit-exact.
         {
@@ -1149,14 +1149,7 @@ static size_t pktResample(Leg& L, const float* sc, size_t n, float* dst8, size_t
                 o[c] = (float)(h00 * p1 + h10 * m1 + h01 * p2 + h11 * m2);
             }
         }
-#else
-        for (int c = 0; c < kInCh; ++c) {
-            const double p1 = kn[1][c], p2 = kn[2][c];
-            const double m1 = (kn[2][c] - kn[0][c]) * 0.5;
-            const double m2 = (kn[3][c] - kn[1][c]) * 0.5;
-            o[c] = (float)(h00 * p1 + h10 * m1 + h01 * p2 + h11 * m2);
-        }
-#endif
+
         s += ratio;
         ++j;
     }
