@@ -1118,10 +1118,10 @@ static void guiBuildPages(HWND w) {
     mkLabel(w, IDC_MIC_STATUS, COLA_X, 400, 820,
             "no calibration yet -- stop the engine, pick a leg, then press CALIBRATE", g_fSml, 32);
     note(w, COLA_X, 434,
-         "Plays 500 ms of white noise on front legs (mains + center), 2 bass\n"
-         "test tones (125, 160 Hz), then a 500 ms sweep (100 Hz..20 kHz).\n"
-         "Noise sets the target; 75% is applied, boosts stop at +3 dB; headroom\n"
-         "prevents clipping. Empty leg3 (rears) calibrates on the mains fold.", 4);
+         "White noise (front legs), 2 bass tones (125/160 Hz), 500 ms sweep\n"
+         "(100 Hz..20 kHz). Raw WASAPI-exclusive: no Windows effects.\n"
+         "Empty leg3 (rears): same raw sweep on the mains, no rear effect.\n"
+         "75% applied, boosts stop at +3 dB; headroom prevents clipping.", 4);
 }
 static void guiShowPage(HWND w, int p);
 static Gdiplus::GraphicsPath* guiRoundPathRaw(const Gdiplus::RectF& r, float rad) {
@@ -2267,8 +2267,9 @@ static LRESULT CALLBACK guiWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 if (MessageBoxA(w,
                         "This plays 500 ms of white noise from the front speakers, then\n"
                         "a bass test and a 500 ms sweep through the selected leg's speaker.\n"
-                        "An empty rear leg (leg3) plays the test on the mains: the rears\n"
-                        "fold there.\n\n"
+                        "The test plays raw (WASAPI exclusive, no Windows effects and\n"
+                        "no rear/surround effect). An empty rear leg (leg3) plays the\n"
+                        "same raw sweep on the mains.\n\n"
                         "Some speakers' frequencies will be LOUD.\n\n"
                         "Make sure your microphone is away from the computer fan in order for\n"
                         "calibration to be accurate.\n\n"
@@ -2288,7 +2289,7 @@ static LRESULT CALLBACK guiWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 g_micCalResult = MicCalResult();
                 g_micCalProg.store(0);
                 g_micCalState.store(1, std::memory_order_release);
-                guiSetStatus(w, "calibrating leg -- white noise, bass test, then 500 ms sweep");
+                guiSetStatus(w, "calibrating leg -- raw (no Windows effects): white noise, bass test, then sweep");
                 if (HWND m = GetDlgItem(w, IDC_MIC_METER)) InvalidateRect(m, nullptr, FALSE);
                 HANDLE h = CreateThread(nullptr, 0, micCalThread, nullptr, 0, nullptr);
                 if (h) CloseHandle(h);

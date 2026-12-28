@@ -556,6 +556,28 @@ static bool micCalAnalyze(const float* x, size_t n, MicCalResult* R, int leg, in
     }
     return true;
 }
+// Calibration playback must be RAW: open the selected render endpoint
+// WASAPI-exclusive, exactly like the engine's legs, so the Windows audio
+// engine and every Windows endpoint effect (Speaker Fill, virtual surround,
+// spatial audio, any APO) stay out of the test signal. There is no shared
+// fallback: if raw mode is refused, calibration fails with a clear message
+// instead of measuring a coloured signal.
+static ma_result micCalOpenRaw(ma_context* ctx, const ma_device_id* devId,
+                               ma_device_data_proc cb, void* user, ma_device* dev)
+{
+    ma_device_config pc = ma_device_config_init(ma_device_type_playback);
+    pc.sampleRate = kSampleRate;
+    pc.periodSizeInMilliseconds = 10;
+    pc.periods = 2;
+    pc.dataCallback = cb;
+    pc.pUserData = user;
+    pc.playback.format = ma_format_f32;
+    pc.playback.channels = 2;
+    pc.playback.shareMode = ma_share_mode_exclusive;
+    pc.playback.pDeviceID = devId;
+    pc.wasapi.usage = ma_wasapi_usage_pro_audio;
+    return ma_device_init(ctx, &pc, dev);
+}
 static bool micCalRun(const std::string& micNeedle, int leg, MicCalResult& out)
 {
     out = MicCalResult();
@@ -573,7 +595,9 @@ static bool micCalRun(const std::string& micNeedle, int leg, MicCalResult& out)
     bool rearFold = false;
     if (leg == 2 && (!legName || !legName[0])) {
         // Empty output_device3: the engine folds the rears (and sides) onto
-        // leg1's mains, so the rear leg calibrates on the mains speaker.
+        // leg1's mains behind the rear/surround effect. Calibration never
+        // touches that effect: the rear leg plays the exact same raw mono
+        // test sweep on the mains device as the mains leg does.
         legName = legNeedle(0);
         rearFold = true;
     }
@@ -603,6 +627,9 @@ static bool micCalRun(const std::string& micNeedle, int leg, MicCalResult& out)
         for (ma_uint32 i = 0; i < nPlay; ++i)
             if (containsCI(pPlay[i].name, nn)) { noisePick[f] = (int)i; break; }
     }
+    // Same endpoint for both front legs: one stream only (a second exclusive
+    // open would be refused and would double the noise level anyway).
+    if (noisePick[0] >= 0 && noisePick[1] == noisePick[0]) noisePick[1] = -1;
     ma_device_id capId = {};
     bool haveCapId = false;
     int pick = -1;
@@ -646,24 +673,6 @@ static bool micCalRun(const std::string& micNeedle, int leg, MicCalResult& out)
         ma_context_uninit(&ctx);
         return false;
     }
-    ma_device_config pc = ma_device_config_init(ma_device_type_playback);
-    pc.sampleRate = kSampleRate;
-    pc.periodSizeInMilliseconds = 10;
-    pc.periods = 2;
-    pc.dataCallback = micCalPlayCb;
-    pc.playback.format = ma_format_f32;
-    pc.playback.channels = 2;
-    pc.playback.shareMode = ma_share_mode_shared;
-    pc.playback.pDeviceID = &playId;
-    ma_device playDev;
-    ma_result pr = ma_device_init(&ctx, &pc, &playDev);
-    if (pr != MA_SUCCESS) {
-        snprintf(out.msg, sizeof(out.msg), "cannot open speaker for the test signal: %s",
-                 ma_result_description(pr));
-        ma_device_uninit(&capDev);
-        ma_context_uninit(&ctx);
-        return false;
-    }
     MicCalNoiseState nstate[2] = {};
     ma_device ndev[2];
     ma_device_id nidArr[2] = {};
@@ -671,23 +680,23 @@ static bool micCalRun(const std::string& micNeedle, int leg, MicCalResult& out)
     int noiseCount = 0;
     for (int f = 0; f < 2; ++f) {
         if (noisePick[f] < 0) continue;
+        const char* nn = pPlay[noisePick[f]].name;
         nstate[f].idx = 0;
         nstate[f].seed = 0x2545F491u + 0x9E3779B9u * (unsigned)(f + 1);
         nidArr[f] = pPlay[noisePick[f]].id;
-        ma_device_config nc = ma_device_config_init(ma_device_type_playback);
-        nc.sampleRate = kSampleRate;
-        nc.periodSizeInMilliseconds = 10;
-        nc.periods = 2;
-        nc.dataCallback = micCalNoiseCb;
-        nc.pUserData = &nstate[f];
-        nc.playback.format = ma_format_f32;
-        nc.playback.channels = 2;
-        nc.playback.shareMode = ma_share_mode_shared;
-        nc.playback.pDeviceID = &nidArr[f];
-        if (ma_device_init(&ctx, &nc, &ndev[f]) == MA_SUCCESS) {
-            nopen[f] = true;
-            ++noiseCount;
+        const ma_result nr = micCalOpenRaw(&ctx, &nidArr[f], micCalNoiseCb,
+                                           &nstate[f], &ndev[f]);
+        if (nr != MA_SUCCESS) {
+            snprintf(out.msg, sizeof(out.msg),
+                     "raw playback refused on \"%s\" (%s) -- close other audio apps and retry",
+                     nn, ma_result_description(nr));
+            for (int k = 0; k < f; ++k) if (nopen[k]) ma_device_uninit(&ndev[k]);
+            ma_device_uninit(&capDev);
+            ma_context_uninit(&ctx);
+            return false;
         }
+        nopen[f] = true;
+        ++noiseCount;
     }
     ma_device_start(&capDev);
     Sleep((DWORD)(kMicCalPreRollSec * 1000.0));
@@ -698,7 +707,25 @@ static bool micCalRun(const std::string& micNeedle, int leg, MicCalResult& out)
         if (!nopen[f]) continue;
         ma_device_stop(&ndev[f]);
         ma_device_uninit(&ndev[f]);
+        nopen[f] = false;
     }
+    // The sweep device shares its endpoint with one of the front noise
+    // devices (leg1 and empty leg3: the mains; leg2: the center), so open
+    // it only now, after the noise streams released the endpoints. One
+    // short pause lets the audio service release them for exclusive use.
+    Sleep(100);
+    ma_device playDev;
+    const ma_result pr = micCalOpenRaw(&ctx, &playId, micCalPlayCb, nullptr, &playDev);
+    if (pr != MA_SUCCESS) {
+        snprintf(out.msg, sizeof(out.msg),
+                 "raw playback refused on \"%s\" (%s) -- close other audio apps and retry",
+                 pPlay[playPick].name, ma_result_description(pr));
+        ma_device_stop(&capDev);
+        ma_device_uninit(&capDev);
+        ma_context_uninit(&ctx);
+        return false;
+    }
+    g_micCalPlayIdx = 0;
     ma_device_start(&playDev);
     Sleep((DWORD)((kMicCalSweepSec + 0.45) * 1000.0));
     ma_device_stop(&playDev);
@@ -712,9 +739,14 @@ static bool micCalRun(const std::string& micNeedle, int leg, MicCalResult& out)
         return false;
     }
     if (!micCalAnalyze(g_micCalRec.data(), got, &out, leg, noiseCount)) return false;
-    if (rearFold) {
+    {
         const size_t ml = strlen(out.msg);
-        snprintf(out.msg + ml, sizeof(out.msg) - ml, ", played on the mains (rear fold)");
+        if (rearFold)
+            snprintf(out.msg + ml, sizeof(out.msg) - ml,
+                     ", raw on the mains (no rear effect)");
+        else
+            snprintf(out.msg + ml, sizeof(out.msg) - ml,
+                     ", raw (no Windows effects)");
     }
     return true;
 }
